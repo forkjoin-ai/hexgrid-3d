@@ -4,7 +4,7 @@
  * This enables IDE support and validation for WGSL while allowing TypeScript imports
  */
 
-import { readFileSync, writeFileSync, readdirSync, statSync, existsSync } from 'fs';
+import { readFileSync, writeFileSync, readdirSync, statSync } from 'fs';
 import { join, dirname, basename, relative } from 'path';
 import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -12,16 +12,25 @@ import { fileURLToPath } from 'url';
 // import.meta.dir is Bun-only; derive the script directory portably for gnode/node.
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 const GENERATED_HEADER = '// AUTO-GENERATED FILE - DO NOT EDIT\n// Generated from .wgsl source by scripts/build-shaders.ts\n\n';
+const MAX_WGSL_FILES = 10_000;
 
 function findWgslFiles(dir: string): string[] {
   const files: string[] = [];
 
   for (const entry of readdirSync(dir)) {
+    if (files.length >= MAX_WGSL_FILES) {
+      throw new RangeError(`Shader source count exceeds ${MAX_WGSL_FILES}: ${dir}`);
+    }
     const fullPath = join(dir, entry);
     const stat = statSync(fullPath);
 
     if (stat.isDirectory()) {
-      files.push(...findWgslFiles(fullPath));
+      for (const childFile of findWgslFiles(fullPath)) {
+        if (files.length >= MAX_WGSL_FILES) {
+          throw new RangeError(`Shader source count exceeds ${MAX_WGSL_FILES}: ${dir}`);
+        }
+        files.push(childFile);
+      }
     } else if (entry.endsWith('.wgsl')) {
       files.push(fullPath);
     }

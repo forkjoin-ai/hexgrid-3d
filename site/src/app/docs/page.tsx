@@ -10,6 +10,18 @@ export const metadata = {
  */
 export default function DocsPage() {
   return (
+    <>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify({
+            '@context': 'https://schema.org',
+            '@type': 'TechArticle',
+            headline: 'HexGrid 3D Documentation',
+            description: 'Complete documentation for HexGrid 3D component',
+          }),
+        }}
+      />
     <div
       itemScope
       itemType="https://schema.org/TechArticle"
@@ -273,5 +285,6 @@ function MyComponent() {
         </section>
       </div>
     </div>
+    </>
   );
 }

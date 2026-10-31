@@ -19,14 +19,40 @@ export class BetaDistribution {
   }
 }
 
+const MAX_MARKOV_TRANSITIONS = 100_000;
+const MAX_FORECAST_STEPS = 10_000;
+const MAX_BOOTSTRAP_ITERATIONS = 4_096;
+const MAX_BOOTSTRAP_DATA_POINTS = 4_096;
+
+function requireBoundedInteger(
+  value: number,
+  maximum: number,
+  name: string
+): number {
+  if (!Number.isSafeInteger(value) || value < 0 || value > maximum) {
+    throw new RangeError(`${name} must be an integer from 0 through ${maximum}`);
+  }
+  return value;
+}
+
 export class MarkovChain {
   private transitions: Map<string, Map<string, number>> = new Map();
+  private transitionCount = 0;
 
   addTransition(from: string, to: string): void {
-    if (!this.transitions.has(from)) {
-      this.transitions.set(from, new Map());
+    let map = this.transitions.get(from);
+    if (!map) {
+      map = new Map();
+      this.transitions.set(from, map);
     }
-    const map = this.transitions.get(from)!;
+    if (!map.has(to)) {
+      if (this.transitionCount >= MAX_MARKOV_TRANSITIONS) {
+        throw new RangeError(
+          `Markov chain exceeds ${MAX_MARKOV_TRANSITIONS} unique transitions`
+        );
+      }
+      this.transitionCount += 1;
+    }
     map.set(to, (map.get(to) ?? 0) + 1);
   }
 
@@ -80,15 +106,20 @@ export class KalmanFilter {
   }
 
   forecast(steps: number): { predictions: number[]; uncertainties: number[] } {
-    const predictions: number[] = [];
-    const uncertainties: number[] = [];
+    const forecastSteps = requireBoundedInteger(
+      steps,
+      MAX_FORECAST_STEPS,
+      'steps'
+    );
+    const predictions = new Array<number>(forecastSteps);
+    const uncertainties = new Array<number>(forecastSteps);
     const state = this.state;
     let uncertainty = this.uncertainty;
 
-    for (let i = 0; i < steps; i++) {
+    for (let i = 0; i < forecastSteps; i++) {
       uncertainty += this.processNoise;
-      predictions.push(state);
-      uncertainties.push(uncertainty);
+      predictions[i] = state;
+      uncertainties[i] = uncertainty;
     }
 
     return { predictions, uncertainties };
@@ -307,13 +338,23 @@ export function bootstrapConfidenceInterval(
   iterations: number = 1000,
   confidence: number = 0.95
 ): { lower: number; upper: number } {
-  const samples: number[] = [];
-  for (let i = 0; i < iterations; i++) {
-    const sample: number[] = [];
-    for (let j = 0; j < data.length; j++) {
-      sample.push(data[Math.floor(Math.random() * data.length)] ?? 0);
+  const bootstrapIterations = requireBoundedInteger(
+    iterations,
+    MAX_BOOTSTRAP_ITERATIONS,
+    'iterations'
+  );
+  const dataPoints = requireBoundedInteger(
+    data.length,
+    MAX_BOOTSTRAP_DATA_POINTS,
+    'data length'
+  );
+  const samples = new Array<number>(bootstrapIterations);
+  for (let i = 0; i < bootstrapIterations; i++) {
+    let sampleTotal = 0;
+    for (let j = 0; j < dataPoints; j++) {
+      sampleTotal += data[Math.floor(Math.random() * dataPoints)] ?? 0;
     }
-    samples.push(sample.reduce((s, x) => s + x, 0) / sample.length);
+    samples[i] = dataPoints === 0 ? Number.NaN : sampleTotal / dataPoints;
   }
   samples.sort((a, b) => a - b);
   const lowerIdx = Math.floor(((1 - confidence) / 2) * samples.length);
@@ -388,9 +429,19 @@ export function normalizedMutualInformation(x: number[], y: number[]): number {
 
 // Math Utilities
 
+const LANCZOS_COEFFICIENT_0 = 76.18009172947146;
+const LANCZOS_COEFFICIENT_1 = -86.50532032941678;
+const LANCZOS_COEFFICIENT_2 = 24.01409824083091;
+const LANCZOS_COEFFICIENT_3 = -1.231739572450155;
+const LANCZOS_COEFFICIENT_4 = 1.20865097386618e-3;
+const LANCZOS_COEFFICIENT_5 = -5.395239384953e-6;
 const LANCZOS_COEFFICIENTS = [
-  76.18009172947146, -86.50532032941678, 24.01409824083091,
-  -1.231739572450155, 1.20865097386618e-3, -5.395239384953e-6,
+  LANCZOS_COEFFICIENT_0,
+  LANCZOS_COEFFICIENT_1,
+  LANCZOS_COEFFICIENT_2,
+  LANCZOS_COEFFICIENT_3,
+  LANCZOS_COEFFICIENT_4,
+  LANCZOS_COEFFICIENT_5,
 ];
 
 /**

@@ -13,6 +13,7 @@ import type {
   GameSphereProps,
   GameSphereConfig,
   CellHighlight,
+  GamePiece,
 } from '../types';
 import { GeodesicHexGrid } from '../math/HexCoordinates';
 import { Vector3 } from '../math/Vector3';
@@ -78,6 +79,7 @@ const HIGHLIGHT_COLORS: Record<string, string> = {
   friendly: '#00ff88',
   contested: '#ff8800',
 };
+const MAX_GAME_CELLS = 100_000;
 
 function getHighlightColor(highlight: CellHighlight): string {
   if (highlight === 'none') return '#000000';
@@ -100,6 +102,95 @@ interface OrbitState {
   lastPinchDist: number;
 }
 
+interface OrbitHandlers {
+  onMouseDown: (event: MouseEvent) => void;
+  onMouseMove: (event: MouseEvent) => void;
+  onMouseUp: () => void;
+  onWheel: (event: WheelEvent) => void;
+  onTouchStart: (event: TouchEvent) => void;
+  onTouchMove: (event: TouchEvent) => void;
+  onTouchEnd: () => void;
+}
+
+function orbitDrag(state: OrbitState, x: number, y: number): void {
+  state.theta -= x * 0.005;
+  state.phi = Math.max(0.1, Math.min(Math.PI - 0.1, state.phi - y * 0.005));
+}
+
+function touchDistance(touches: TouchList): number {
+  const dx = touches[0].clientX - touches[1].clientX;
+  const dy = touches[0].clientY - touches[1].clientY;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+
+function createOrbitHandlers(state: OrbitState): OrbitHandlers {
+  const onMouseDown = (event: MouseEvent) => {
+    state.isDragging = true;
+    state.lastX = event.clientX;
+    state.lastY = event.clientY;
+  };
+  const onMouseMove = (event: MouseEvent) => {
+    if (!state.isDragging) return;
+    orbitDrag(state, event.clientX - state.lastX, event.clientY - state.lastY);
+    state.lastX = event.clientX;
+    state.lastY = event.clientY;
+  };
+  const onMouseUp = () => { state.isDragging = false; };
+  const onWheel = (event: WheelEvent) => {
+    event.preventDefault();
+    state.distance = Math.max(6, Math.min(30, state.distance + event.deltaY * 0.01));
+  };
+  const onTouchStart = (event: TouchEvent) => {
+    if (event.touches.length === 1) {
+      state.isDragging = true;
+      state.lastX = event.touches[0].clientX;
+      state.lastY = event.touches[0].clientY;
+    } else if (event.touches.length === 2) {
+      state.isPinching = true;
+      state.lastPinchDist = touchDistance(event.touches);
+    }
+  };
+  const onTouchMove = (event: TouchEvent) => {
+    if (event.touches.length === 1 && state.isDragging) {
+      const touch = event.touches[0];
+      orbitDrag(state, touch.clientX - state.lastX, touch.clientY - state.lastY);
+      state.lastX = touch.clientX;
+      state.lastY = touch.clientY;
+      return;
+    }
+    if (event.touches.length === 2 && state.isPinching) {
+      const distance = touchDistance(event.touches);
+      state.distance = Math.max(6, Math.min(30, state.distance + (state.lastPinchDist - distance) * 0.02));
+      state.lastPinchDist = distance;
+    }
+  };
+  const onTouchEnd = () => {
+    state.isDragging = false;
+    state.isPinching = false;
+  };
+  return { onMouseDown, onMouseMove, onMouseUp, onWheel, onTouchStart, onTouchMove, onTouchEnd };
+}
+
+function attachOrbitHandlers(canvas: HTMLCanvasElement, handlers: OrbitHandlers): void {
+  canvas.addEventListener('mousedown', handlers.onMouseDown);
+  window.addEventListener('mousemove', handlers.onMouseMove);
+  window.addEventListener('mouseup', handlers.onMouseUp);
+  canvas.addEventListener('wheel', handlers.onWheel, { passive: false });
+  canvas.addEventListener('touchstart', handlers.onTouchStart, { passive: true });
+  canvas.addEventListener('touchmove', handlers.onTouchMove, { passive: true });
+  canvas.addEventListener('touchend', handlers.onTouchEnd);
+}
+
+function detachOrbitHandlers(canvas: HTMLCanvasElement, handlers: OrbitHandlers): void {
+  canvas.removeEventListener('mousedown', handlers.onMouseDown);
+  window.removeEventListener('mousemove', handlers.onMouseMove);
+  window.removeEventListener('mouseup', handlers.onMouseUp);
+  canvas.removeEventListener('wheel', handlers.onWheel);
+  canvas.removeEventListener('touchstart', handlers.onTouchStart);
+  canvas.removeEventListener('touchmove', handlers.onTouchMove);
+  canvas.removeEventListener('touchend', handlers.onTouchEnd);
+}
+
 function createOrbitControls(
   camera: THREE.PerspectiveCamera,
   canvas: HTMLCanvasElement,
@@ -120,75 +211,8 @@ function createOrbitControls(
     isPinching: false,
     lastPinchDist: 0,
   };
-
-  const onMouseDown = (e: MouseEvent) => {
-    state.isDragging = true;
-    state.lastX = e.clientX;
-    state.lastY = e.clientY;
-  };
-
-  const onMouseMove = (e: MouseEvent) => {
-    if (!state.isDragging) return;
-    const dx = e.clientX - state.lastX;
-    const dy = e.clientY - state.lastY;
-    state.theta -= dx * 0.005;
-    state.phi = Math.max(0.1, Math.min(Math.PI - 0.1, state.phi - dy * 0.005));
-    state.lastX = e.clientX;
-    state.lastY = e.clientY;
-  };
-
-  const onMouseUp = () => {
-    state.isDragging = false;
-  };
-
-  const onWheel = (e: WheelEvent) => {
-    e.preventDefault();
-    state.distance = Math.max(6, Math.min(30, state.distance + e.deltaY * 0.01));
-  };
-
-  const onTouchStart = (e: TouchEvent) => {
-    if (e.touches.length === 1) {
-      state.isDragging = true;
-      state.lastX = e.touches[0].clientX;
-      state.lastY = e.touches[0].clientY;
-    } else if (e.touches.length === 2) {
-      state.isPinching = true;
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      state.lastPinchDist = Math.sqrt(dx * dx + dy * dy);
-    }
-  };
-
-  const onTouchMove = (e: TouchEvent) => {
-    if (e.touches.length === 1 && state.isDragging) {
-      const dx = e.touches[0].clientX - state.lastX;
-      const dy = e.touches[0].clientY - state.lastY;
-      state.theta -= dx * 0.005;
-      state.phi = Math.max(0.1, Math.min(Math.PI - 0.1, state.phi - dy * 0.005));
-      state.lastX = e.touches[0].clientX;
-      state.lastY = e.touches[0].clientY;
-    } else if (e.touches.length === 2 && state.isPinching) {
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      const dist = Math.sqrt(dx * dx + dy * dy);
-      const delta = state.lastPinchDist - dist;
-      state.distance = Math.max(6, Math.min(30, state.distance + delta * 0.02));
-      state.lastPinchDist = dist;
-    }
-  };
-
-  const onTouchEnd = () => {
-    state.isDragging = false;
-    state.isPinching = false;
-  };
-
-  canvas.addEventListener('mousedown', onMouseDown);
-  window.addEventListener('mousemove', onMouseMove);
-  window.addEventListener('mouseup', onMouseUp);
-  canvas.addEventListener('wheel', onWheel, { passive: false });
-  canvas.addEventListener('touchstart', onTouchStart, { passive: true });
-  canvas.addEventListener('touchmove', onTouchMove, { passive: true });
-  canvas.addEventListener('touchend', onTouchEnd);
+  const handlers = createOrbitHandlers(state);
+  attachOrbitHandlers(canvas, handlers);
 
   const update = () => {
     camera.position.set(
@@ -200,13 +224,7 @@ function createOrbitControls(
   };
 
   const dispose = () => {
-    canvas.removeEventListener('mousedown', onMouseDown);
-    window.removeEventListener('mousemove', onMouseMove);
-    window.removeEventListener('mouseup', onMouseUp);
-    canvas.removeEventListener('wheel', onWheel);
-    canvas.removeEventListener('touchstart', onTouchStart);
-    canvas.removeEventListener('touchmove', onTouchMove);
-    canvas.removeEventListener('touchend', onTouchEnd);
+    detachOrbitHandlers(canvas, handlers);
   };
 
   return { state, update, dispose };
@@ -238,6 +256,40 @@ function getCellUnderMouse(
   return null;
 }
 
+function updatePieceBadge(meshGroup: THREE.Group, piece: GamePiece): void {
+  if (!piece.count || piece.count <= 1) return;
+  const existingBadge = meshGroup.getObjectByName('count-badge');
+  if (existingBadge) meshGroup.remove(existingBadge);
+
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d');
+  if (!context) return;
+  canvas.width = 128;
+  canvas.height = 128;
+  context.beginPath();
+  context.arc(64, 64, 50, 0, Math.PI * 2);
+  context.fillStyle = 'rgba(0,0,0,0.7)';
+  context.fill();
+  context.strokeStyle = piece.color ?? '#ffffff';
+  context.lineWidth = 4;
+  context.stroke();
+  context.font = 'bold 56px Consolas, "Courier New", monospace';
+  context.textAlign = 'center';
+  context.textBaseline = 'middle';
+  context.fillStyle = piece.color ?? '#ffffff';
+  context.fillText(String(piece.count), 64, 64);
+
+  const badge = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: new THREE.CanvasTexture(canvas),
+    transparent: true,
+    depthTest: false,
+  }));
+  badge.scale.set(0.5, 0.5, 1);
+  badge.position.y = 0.6;
+  badge.name = 'count-badge';
+  meshGroup.add(badge);
+}
+
 // ---------------------------------------------------------------------------
 // GameSphere Component
 // ---------------------------------------------------------------------------
@@ -247,7 +299,7 @@ export const GameSphere = ({
   config: configProp, events, width = '100%', height = '100%', className, style, rendererRef, sceneRef, paused = false, children, }: GameSphereProps) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const rendererInternalRef = useRef<THREE.WebGLRenderer | null>(null);
+  const rendererInternalRef = useRef<ReturnType<typeof THREE.createRendererSync> | null>(null);
   const sceneInternalRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const orbitRef = useRef<ReturnType<typeof createOrbitControls> | null>(null);
@@ -284,7 +336,7 @@ export const GameSphere = ({
       canvas,
       antialias: config.enableAntialias,
       alpha: true,
-    }) as unknown as THREE.WebGLRenderer;
+    });
     renderer.setPixelRatio(config.pixelRatio);
     renderer.setClearColor(0x000000, 0);
     if (config.enableShadows) {
@@ -391,15 +443,19 @@ export const GameSphere = ({
   const buildAllCells = useCallback(
     (grid: GeodesicHexGrid,  cfg: Required<GameSphereConfig>) => {
       const cellGroup = cellGroupRef.current;
+      const cellCount = grid.hexCenters.length;
+      if (cellCount > MAX_GAME_CELLS) {
+        throw new RangeError(`Game sphere exceeds ${MAX_GAME_CELLS} cells`);
+      }
 
       // Clear existing
       while (cellGroup.children.length > 0) {
         cellGroup.remove(cellGroup.children[0]);
       }
-      cellMeshesRef.current = [];
-      cellBordersRef.current = [];
+      const cellMeshes = new Array<THREE.Mesh>(cellCount);
+      const cellBorders = new Array<THREE.LineLoop | null>(cellCount);
 
-      for (let i = 0; i < grid.hexCenters.length; i++) {
+      for (let i = 0; i < cellCount; i++) {
         const center = grid.hexCenters[i];
         const isPentagon = grid.isPentagon(i);
         const sides = grid.getHexSides(i);
@@ -416,14 +472,16 @@ export const GameSphere = ({
         face.userData.isPentagon = isPentagon;
         face.userData.baseColor = baseColor;
         cellGroup.add(face);
-        cellMeshesRef.current.push(face);
+        cellMeshes[i] = face;
 
         // Cell border
         const border = buildCellBorder(cellVertices, cfg.sphereRadius, borderColor);
         border.userData.cellIndex = i;
         cellGroup.add(border);
-        cellBordersRef.current.push(border);
+        cellBorders[i] = border;
       }
+      cellMeshesRef.current = cellMeshes;
+      cellBordersRef.current = cellBorders;
     },
     [],
   );
@@ -591,41 +649,7 @@ export const GameSphere = ({
               piece.offsetY ?? 0.05,
             );
 
-            // Update count badge if count changed
-            const existingBadge = meshGroup.getObjectByName('count-badge');
-            if (piece.count && piece.count > 1) {
-              if (existingBadge) {
-                meshGroup.remove(existingBadge);
-              }
-              // Rebuild badge
-              const canvas = document.createElement('canvas');
-              const ctx = canvas.getContext('2d')!;
-              canvas.width = 128;
-              canvas.height = 128;
-              ctx.beginPath();
-              ctx.arc(64, 64, 50, 0, Math.PI * 2);
-              ctx.fillStyle = 'rgba(0,0,0,0.7)';
-              ctx.fill();
-              ctx.strokeStyle = piece.color ?? '#ffffff';
-              ctx.lineWidth = 4;
-              ctx.stroke();
-              ctx.font = 'bold 56px Consolas, "Courier New", monospace';
-              ctx.textAlign = 'center';
-              ctx.textBaseline = 'middle';
-              ctx.fillStyle = piece.color ?? '#ffffff';
-              ctx.fillText(String(piece.count), 64, 64);
-              const texture = new THREE.CanvasTexture(canvas);
-              const spriteMat = new THREE.SpriteMaterial({
-                map: texture,
-                transparent: true,
-                depthTest: false,
-              });
-              const badge = new THREE.Sprite(spriteMat);
-              badge.scale.set(0.5, 0.5, 1);
-              badge.position.y = 0.6;
-              badge.name = 'count-badge';
-              meshGroup.add(badge);
-            }
+            updatePieceBadge(meshGroup, piece);
           }
         }
       }
@@ -667,7 +691,9 @@ export const GameSphere = ({
   useEffect(() => {
     const canvas = canvasRef.current;
     const camera = cameraRef.current;
-    if (!canvas || !camera || !config.enableRaycasting) return;
+    if (canvas === null) return;
+    if (camera === null) return;
+    if (config.enableRaycasting === false) return;
 
     const handleClick = (e: MouseEvent) => {
       const cellIndex = getCellUnderMouse(e, canvas, camera, cellMeshesRef.current);
@@ -709,7 +735,9 @@ export const GameSphere = ({
     const renderer = rendererInternalRef.current;
     const scene = sceneInternalRef.current;
     const camera = cameraRef.current;
-    if (!renderer || !scene || !camera) return;
+    if (renderer === null) return;
+    if (scene === null) return;
+    if (camera === null) return;
 
     const animate = () => {
       rafRef.current = requestAnimationFrame(animate);

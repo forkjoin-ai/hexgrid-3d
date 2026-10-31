@@ -1,5 +1,20 @@
 import { Vector2 } from '../math/Vector3';
 
+const MAX_STREAMLINE_STEPS = 10_000;
+
+function requireStreamlineSteps(steps: number): number {
+  if (
+    !Number.isSafeInteger(steps) ||
+    steps < 0 ||
+    steps > MAX_STREAMLINE_STEPS
+  ) {
+    throw new RangeError(
+      `maxSteps must be an integer from 0 through ${MAX_STREAMLINE_STEPS}`
+    );
+  }
+  return steps;
+}
+
 export interface FlowFieldConfig {
   width: number;
   height: number;
@@ -103,21 +118,25 @@ export class FlowField2D {
     y: number,
     options: { maxLength: number; stepSize: number; maxSteps: number }
   ): Streamline {
-    const points: Vector2[] = [new Vector2(x, y)];
+    const maxSteps = requireStreamlineSteps(options.maxSteps);
+    const points = new Array<Vector2>(maxSteps + 1);
+    let pointCount = 1;
+    points[0] = new Vector2(x, y);
     let current = new Vector2(x, y);
-    for (let i = 0; i < options.maxSteps; i++) {
+    for (let i = 0; i < maxSteps; i++) {
       const velocity = this.sample(current.x, current.y);
       const next = new Vector2(
         current.x + velocity.x * options.stepSize,
         current.y + velocity.y * options.stepSize
       );
-      points.push(next);
+      points[pointCount] = next;
+      pointCount += 1;
       current = next;
-      if (points.length * options.stepSize >= options.maxLength) {
+      if (pointCount * options.stepSize >= options.maxLength) {
         break;
       }
     }
-    return { points };
+    return { points: points.slice(0, pointCount) };
   }
 }
 

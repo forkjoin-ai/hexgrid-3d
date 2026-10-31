@@ -7,6 +7,15 @@
 
 import { Vector3 } from '../math/Vector3';
 
+const MAX_STREAMLINE_STEPS = 10_000;
+
+function requireStreamlineSteps(steps: number): number {
+  if (!Number.isSafeInteger(steps) || steps < 0 || steps > MAX_STREAMLINE_STEPS) {
+    throw new RangeError(`maxSteps must be an integer from 0 through ${MAX_STREAMLINE_STEPS}`);
+  }
+  return steps;
+}
+
 /**
  * Configuration for the flow field
  */
@@ -285,12 +294,14 @@ export class FlowField3D {
    * Trace a streamline from a starting point
    */
   traceStreamline(start: Vector3, options: StreamlineOptions = {}): Vector3[] {
-    const maxSteps = options.maxSteps ?? 100;
+    const maxSteps = requireStreamlineSteps(options.maxSteps ?? 100);
     const stepSize = options.stepSize ?? this.resolution;
     const minVelocity = options.minVelocity ?? 0.001;
     const bidirectional = options.bidirectional ?? false;
 
-    const points: Vector3[] = [start];
+    const points = new Array<Vector3>(maxSteps + 1);
+    let pointCount = 1;
+    points[0] = start;
 
     // Trace forward
     let pos = new Vector3(start.x, start.y, start.z);
@@ -306,13 +317,15 @@ export class FlowField3D {
         pos.y + (vel.y / speed) * stepSize,
         pos.z + (vel.z / speed) * stepSize
       );
-      points.push(pos);
+      points[pointCount] = pos;
+      pointCount += 1;
     }
 
     // Trace backward
     if (bidirectional) {
       pos = new Vector3(start.x, start.y, start.z);
-      const backwardPoints: Vector3[] = [];
+      const backwardPoints = new Array<Vector3>(maxSteps);
+      let backwardPointCount = 0;
 
       for (let i = 0; i < maxSteps; i++) {
         const vel = this.sample(pos);
@@ -326,13 +339,17 @@ export class FlowField3D {
           pos.y - (vel.y / speed) * stepSize,
           pos.z - (vel.z / speed) * stepSize
         );
-        backwardPoints.unshift(pos);
+        backwardPoints[maxSteps - backwardPointCount - 1] = pos;
+        backwardPointCount += 1;
       }
 
-      return [...backwardPoints, ...points];
+      return [
+        ...backwardPoints.slice(maxSteps - backwardPointCount),
+        ...points.slice(0, pointCount),
+      ];
     }
 
-    return points;
+    return points.slice(0, pointCount);
   }
 
   /**

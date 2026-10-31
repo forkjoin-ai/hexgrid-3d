@@ -4,7 +4,7 @@
  * Displays play-by-play narration messages with sparklines in a NOC dashboard style.
  */
 
-import React, { useEffect, useRef } from '@a0n/raect';
+import React, { useEffect, useRef, useState } from '@a0n/raect';
 import { NarrationMessage } from '../lib/narration';
 import { StatsTracker } from '../lib/stats-tracker';
 import { getAccentRgba, getAccentHex } from '../lib/theme-colors';
@@ -20,6 +20,15 @@ export const NarrationOverlay = ({
   messages, statsTracker, isVisible, onClose, }: NarrationOverlayProps) => {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
+
+  useEffect(() => {
+    const preference = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const updatePreference = () => setPrefersReducedMotion(preference.matches);
+    updatePreference();
+    preference.addEventListener('change', updatePreference);
+    return () => preference.removeEventListener('change', updatePreference);
+  }, []);
 
   // Auto-scroll to latest message
   useEffect(() => {
@@ -56,7 +65,9 @@ export const NarrationOverlay = ({
         color: getAccentHex(),
         boxShadow: `0 0 20px ${getAccentRgba(0.2)}`,
         // Fade transition
-        transition: 'opacity 220ms ease, transform 220ms ease',
+        transition: prefersReducedMotion
+          ? 'none'
+          : 'opacity 220ms ease, transform 220ms ease',
         opacity: isVisible ? 1 : 0,
         transform: isVisible ? 'translateY(0px)' : 'translateY(-6px)',
         pointerEvents: isVisible ? ('auto' as const) : ('none' as const),

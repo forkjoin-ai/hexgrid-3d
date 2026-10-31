@@ -9,6 +9,7 @@ import * as THREE from '@a0n/aeon-3d/three';
 import type {
   GamePiece,
   PieceShape,
+  PieceAnimation,
   PieceAnimationConfig,
   CellGameState,
 } from '../types';
@@ -17,81 +18,78 @@ import type {
 // Geometry cache — shared across all pieces to avoid duplicate geometry alloc
 // ---------------------------------------------------------------------------
 const geometryCache = new Map<string, THREE.BufferGeometry>();
+const cachedGeometryInstances = new WeakSet<THREE.BufferGeometry>();
+
+const geometryFactories: Record<PieceShape, () => THREE.BufferGeometry> = {
+  sphere: () => new THREE.SphereGeometry(0.5, 24, 16),
+  cube: () => new THREE.BoxGeometry(0.7, 0.7, 0.7),
+  cone: () => new THREE.ConeGeometry(0.4, 0.9, 16),
+  cylinder: () => new THREE.CylinderGeometry(0.35, 0.35, 0.8, 16),
+  pyramid: () => new THREE.ConeGeometry(0.5, 0.9, 4),
+  torus: () => new THREE.TorusGeometry(0.35, 0.12, 12, 24),
+  ring: () => new THREE.TorusGeometry(0.45, 0.06, 8, 32),
+  flag: createFlagGeometry,
+  star: () => new THREE.OctahedronGeometry(0.5, 0).scale(1, 1.3, 1),
+  diamond: () => new THREE.OctahedronGeometry(0.45, 0),
+  capsule: () => new THREE.CapsuleGeometry(0.25, 0.5, 8, 16),
+  octahedron: () => new THREE.OctahedronGeometry(0.5, 0),
+  dodecahedron: () => new THREE.DodecahedronGeometry(0.45, 0),
+  icosahedron: () => new THREE.IcosahedronGeometry(0.45, 0),
+};
+
+function createFlagGeometry(): THREE.BufferGeometry {
+  const pole = new THREE.CylinderGeometry(0.02, 0.02, 1.0, 6);
+  const flag = new THREE.PlaneGeometry(0.5, 0.3);
+  pole.translate(0, 0.5, 0);
+  flag.translate(0.25, 0.85, 0);
+  return mergeGeometries([pole, flag]) ?? pole;
+}
 
 function getCachedGeometry(shape: PieceShape): THREE.BufferGeometry {
-  if (geometryCache.has(shape)) return geometryCache.get(shape)!;
-
-  let geo: THREE.BufferGeometry;
-  switch (shape) {
-    case 'sphere':
-      geo = new THREE.SphereGeometry(0.5, 24, 16);
-      break;
-    case 'cube':
-      geo = new THREE.BoxGeometry(0.7, 0.7, 0.7);
-      break;
-    case 'cone':
-      geo = new THREE.ConeGeometry(0.4, 0.9, 16);
-      break;
-    case 'cylinder':
-      geo = new THREE.CylinderGeometry(0.35, 0.35, 0.8, 16);
-      break;
-    case 'pyramid':
-      geo = new THREE.ConeGeometry(0.5, 0.9, 4);
-      break;
-    case 'torus':
-      geo = new THREE.TorusGeometry(0.35, 0.12, 12, 24);
-      break;
-    case 'ring':
-      geo = new THREE.TorusGeometry(0.45, 0.06, 8, 32);
-      break;
-    case 'flag': {
-      // Flag = thin vertical pole + rectangular flag
-      const _group = new THREE.BufferGeometry();
-      const pole = new THREE.CylinderGeometry(0.02, 0.02, 1.0, 6);
-      const flag = new THREE.PlaneGeometry(0.5, 0.3);
-      pole.translate(0, 0.5, 0);
-      flag.translate(0.25, 0.85, 0);
-      const merged = mergeGeometries([pole, flag]);
-      geo = merged ?? pole;
-      break;
-    }
-    case 'star': {
-      // Octahedron as a star approximation
-      geo = new THREE.OctahedronGeometry(0.5, 0);
-      geo.scale(1, 1.3, 1); // elongate vertically
-      break;
-    }
-    case 'diamond':
-      geo = new THREE.OctahedronGeometry(0.45, 0);
-      break;
-    case 'capsule':
-      geo = new THREE.CapsuleGeometry(0.25, 0.5, 8, 16);
-      break;
-    case 'octahedron':
-      geo = new THREE.OctahedronGeometry(0.5, 0);
-      break;
-    case 'dodecahedron':
-      geo = new THREE.DodecahedronGeometry(0.45, 0);
-      break;
-    case 'icosahedron':
-      geo = new THREE.IcosahedronGeometry(0.45, 0);
-      break;
-    default:
-      geo = new THREE.SphereGeometry(0.5, 24, 16);
-  }
-
+  const cached = geometryCache.get(shape);
+  if (cached) return cached;
+  const geo = geometryFactories[shape]();
   geometryCache.set(shape, geo);
+  cachedGeometryInstances.add(geo);
   return geo;
 }
 
 /** Simple merge helper — concat two BufferGeometries into one */
+const MAX_MERGED_GEOMETRY_PARTS = 8;
+const MAX_MERGED_GEOMETRY_VERTICES = 100_000;
+
 function mergeGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeometry | null {
   if (geos.length === 0) return null;
   if (geos.length === 1) return geos[0];
+  if (geos.length > MAX_MERGED_GEOMETRY_PARTS) {
+    throw new RangeError(`Cannot merge more than ${MAX_MERGED_GEOMETRY_PARTS} geometries`);
+  }
 
-  const positions: number[] = [];
-  const normals: number[] = [];
-  const indices: number[] = [];
+  let vertexCount = 0;
+  let normalCount = 0;
+  let indexCount = 0;
+  for (const geo of geos) {
+    const position = geo.getAttribute('position');
+    const normal = geo.getAttribute('normal');
+    const index = geo.getIndex();
+    vertexCount += position?.count ?? 0;
+    normalCount += normal?.count ?? 0;
+    indexCount += index?.count ?? 0;
+    if (
+      vertexCount > MAX_MERGED_GEOMETRY_VERTICES ||
+      normalCount > MAX_MERGED_GEOMETRY_VERTICES ||
+      indexCount > MAX_MERGED_GEOMETRY_VERTICES * 3
+    ) {
+      throw new RangeError('Merged geometry exceeds the configured vertex budget');
+    }
+  }
+
+  const positions = new Array<number>(vertexCount * 3);
+  const normals = new Array<number>(normalCount * 3);
+  const indices = new Array<number>(indexCount);
+  let positionOffset = 0;
+  let normalOffset = 0;
+  let outputIndex = 0;
   let indexOffset = 0;
 
   for (const geo of geos) {
@@ -101,17 +99,24 @@ function mergeGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeometry | n
 
     if (pos) {
       for (let i = 0; i < pos.count; i++) {
-        positions.push(pos.getX(i), pos.getY(i), pos.getZ(i));
+        positions[positionOffset] = pos.getX(i);
+        positions[positionOffset + 1] = pos.getY(i);
+        positions[positionOffset + 2] = pos.getZ(i);
+        positionOffset += 3;
       }
     }
     if (norm) {
       for (let i = 0; i < norm.count; i++) {
-        normals.push(norm.getX(i), norm.getY(i), norm.getZ(i));
+        normals[normalOffset] = norm.getX(i);
+        normals[normalOffset + 1] = norm.getY(i);
+        normals[normalOffset + 2] = norm.getZ(i);
+        normalOffset += 3;
       }
     }
     if (idx) {
       for (let i = 0; i < idx.count; i++) {
-        indices.push(idx.array[i] + indexOffset);
+        indices[outputIndex] = idx.array[i] + indexOffset;
+        outputIndex += 1;
       }
     }
     indexOffset += pos ? pos.count : 0;
@@ -230,6 +235,88 @@ function createCountBadge(count: number, color: string): THREE.Sprite {
   return sprite;
 }
 
+function createPieceBaseMesh(piece: GamePiece): THREE.Object3D {
+  if (piece.object3D) return (piece.object3D as THREE.Object3D).clone();
+  if (piece.modelUrl) {
+    const placeholder = new THREE.Mesh(
+      getCachedGeometry('sphere'),
+      new THREE.MeshStandardMaterial({
+        color: piece.color ?? '#888888',
+        wireframe: true,
+      })
+    );
+    placeholder.name = 'gltf-placeholder';
+    placeholder.userData.modelUrl = piece.modelUrl;
+    return placeholder;
+  }
+  return new THREE.Mesh(
+    getCachedGeometry(piece.shape ?? 'sphere'),
+    createPieceMaterial(piece)
+  );
+}
+
+function applyPieceTransform(piece: GamePiece, mesh: THREE.Object3D): void {
+  if (piece.scale !== undefined) {
+    if (typeof piece.scale === 'number') mesh.scale.setScalar(piece.scale);
+    else mesh.scale.set(piece.scale[0], piece.scale[1], piece.scale[2]);
+  }
+  if (piece.rotationY !== undefined) mesh.rotation.y = piece.rotationY;
+}
+
+function addStackedMeshes(
+  group: THREE.Group,
+  mesh: THREE.Object3D,
+  count: number,
+  stackStyle: GamePiece['stackStyle']
+): void {
+  if (count <= 1 || (stackStyle !== 'stack' && stackStyle !== 'ring')) return;
+  const itemCount = Math.min(count, stackStyle === 'stack' ? 5 : 8);
+  const ringRadius = 0.25;
+  for (let i = 1; i < itemCount; i++) {
+    const clone = mesh.clone();
+    if (stackStyle === 'stack') clone.position.y += i * 0.15;
+    else {
+      const angle = (i / itemCount) * Math.PI * 2;
+      clone.position.x += Math.cos(angle) * ringRadius;
+      clone.position.z += Math.sin(angle) * ringRadius;
+      clone.scale.multiplyScalar(0.6);
+    }
+    clone.name = `piece-${stackStyle}-${i}`;
+    group.add(clone);
+  }
+}
+
+function addPieceDecoration(
+  group: THREE.Group,
+  piece: GamePiece,
+  count: number,
+  stackStyle: GamePiece['stackStyle']
+): void {
+  if (count > 1 && stackStyle === 'badge') {
+    const badge = createCountBadge(count, piece.color ?? '#ffffff');
+    badge.position.y = 0.6;
+    badge.name = 'count-badge';
+    group.add(badge);
+  }
+  if (!piece.label) return;
+  const labelSprite = createLabelSprite(
+    piece.label,
+    piece.labelColor ?? piece.color ?? '#ffffff'
+  );
+  labelSprite.position.y =
+    count > 1 && stackStyle === 'stack' ? 0.15 * Math.min(count, 5) + 0.5 : 0.7;
+  labelSprite.name = 'piece-label';
+  group.add(labelSprite);
+}
+
+function storePieceAnimation(group: THREE.Group, piece: GamePiece): void {
+  if (!piece.animation || piece.animation === 'none') return;
+  group.userData.animation =
+    typeof piece.animation === 'string'
+      ? { type: piece.animation }
+      : piece.animation;
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -243,103 +330,16 @@ export function buildPieceMesh(piece: GamePiece): THREE.Group {
   group.name = `piece-${piece.id}`;
   group.userData = { pieceId: piece.id, piece };
 
-  // --- Main mesh ---
-  let mesh: THREE.Object3D;
-
-  if (piece.object3D) {
-    // Custom Object3D — clone it
-    mesh = (piece.object3D as THREE.Object3D).clone();
-  } else if (piece.modelUrl) {
-    // GLTF placeholder — will be replaced asynchronously
-    const placeholder = new THREE.Mesh(
-      getCachedGeometry('sphere'),
-      new THREE.MeshStandardMaterial({ color: piece.color ?? '#888888', wireframe: true }),
-    );
-    placeholder.name = 'gltf-placeholder';
-    placeholder.userData.modelUrl = piece.modelUrl;
-    mesh = placeholder;
-  } else {
-    // Primitive shape
-    const shape = piece.shape ?? 'sphere';
-    const geo = getCachedGeometry(shape);
-    const mat = createPieceMaterial(piece);
-    mesh = new THREE.Mesh(geo, mat);
-  }
-
-  // --- Scale ---
-  if (piece.scale !== undefined) {
-    if (typeof piece.scale === 'number') {
-      mesh.scale.setScalar(piece.scale);
-    } else {
-      mesh.scale.set(piece.scale[0], piece.scale[1], piece.scale[2]);
-    }
-  }
-
-  // --- Rotation ---
-  if (piece.rotationY !== undefined) {
-    mesh.rotation.y = piece.rotationY;
-  }
-
+  const mesh = createPieceBaseMesh(piece);
+  applyPieceTransform(piece, mesh);
   mesh.name = 'piece-mesh';
   group.add(mesh);
 
-  // --- Stack rendering for count > 1 ---
   const count = piece.count ?? 1;
   const stackStyle = piece.stackStyle ?? 'badge';
-
-  if (count > 1 && stackStyle === 'stack') {
-    // Render stacked copies offset upward
-    const stackCount = Math.min(count, 5); // visual cap
-    for (let i = 1; i < stackCount; i++) {
-      const clone = mesh.clone();
-      clone.position.y += i * 0.15;
-      clone.name = `piece-stack-${i}`;
-      group.add(clone);
-    }
-  } else if (count > 1 && stackStyle === 'ring') {
-    // Render copies in a ring around the center
-    const ringCount = Math.min(count, 8);
-    const ringRadius = 0.25;
-    for (let i = 1; i < ringCount; i++) {
-      const angle = (i / ringCount) * Math.PI * 2;
-      const clone = mesh.clone();
-      clone.position.x += Math.cos(angle) * ringRadius;
-      clone.position.z += Math.sin(angle) * ringRadius;
-      clone.scale.multiplyScalar(0.6);
-      clone.name = `piece-ring-${i}`;
-      group.add(clone);
-    }
-  }
-
-  // --- Count badge (default for count > 1) ---
-  if (count > 1 && stackStyle === 'badge') {
-    const badge = createCountBadge(count, piece.color ?? '#ffffff');
-    badge.position.y = 0.6;
-    badge.name = 'count-badge';
-    group.add(badge);
-  }
-
-  // --- Label sprite ---
-  if (piece.label) {
-    const labelSprite = createLabelSprite(
-      piece.label,
-      piece.labelColor ?? piece.color ?? '#ffffff',
-    );
-    labelSprite.position.y = count > 1 && stackStyle === 'stack'
-      ? 0.15 * Math.min(count, 5) + 0.5
-      : 0.7;
-    labelSprite.name = 'piece-label';
-    group.add(labelSprite);
-  }
-
-  // --- Store animation config ---
-  if (piece.animation && piece.animation !== 'none') {
-    const animConfig: PieceAnimationConfig = typeof piece.animation === 'string'
-      ? { type: piece.animation }
-      : piece.animation;
-    group.userData.animation = animConfig;
-  }
-
+  addStackedMeshes(group, mesh, count, stackStyle);
+  addPieceDecoration(group, piece, count, stackStyle);
+  storePieceAnimation(group, piece);
   return group;
 }
 
@@ -379,6 +379,42 @@ export function placePieceOnSphere(
  * @param time       - Elapsed time in seconds
  * @param deltaTime  - Frame delta in seconds
  */
+type PieceAnimationHandler = (
+  mesh: THREE.Object3D,
+  config: PieceAnimationConfig,
+  phase: number,
+  speed: number,
+  amplitude: number
+) => void;
+
+const pieceAnimationHandlers: Record<PieceAnimation, PieceAnimationHandler> = {
+  none: () => {},
+  spin: (mesh, config, _phase, speed) => {
+    const axis = config.axis ?? [0, 1, 0];
+    mesh.rotateOnAxis(new THREE.Vector3(axis[0], axis[1], axis[2]).normalize(), 0.02 * speed);
+  },
+  bob: (mesh, _config, phase, _speed, amplitude) => {
+    mesh.position.y = Math.sin(phase * 2) * 0.1 * amplitude;
+  },
+  pulse: (mesh, _config, phase, _speed, amplitude) => {
+    mesh.scale.setScalar(1 + Math.sin(phase * 3) * 0.1 * amplitude);
+  },
+  wobble: (mesh, _config, phase, _speed, amplitude) => {
+    mesh.rotation.x = Math.sin(phase * 2.5) * 0.15 * amplitude;
+    mesh.rotation.z = Math.cos(phase * 2.5) * 0.15 * amplitude;
+  },
+  orbit: (mesh, _config, phase, _speed, amplitude) => {
+    const radius = 0.2 * amplitude;
+    mesh.position.x = Math.cos(phase * 2) * radius;
+    mesh.position.z = Math.sin(phase * 2) * radius;
+  },
+  glow: (mesh, _config, phase, _speed, amplitude) => {
+    if (mesh instanceof THREE.Mesh && mesh.material instanceof THREE.MeshStandardMaterial) {
+      mesh.material.emissiveIntensity = 0.3 + Math.sin(phase * 3) * 0.3 * amplitude;
+    }
+  },
+};
+
 export function animatePiece(
   pieceGroup: THREE.Group,
   time: number,
@@ -390,48 +426,12 @@ export function animatePiece(
   const speed = config.speed ?? 1.0;
   const amplitude = config.amplitude ?? 1.0;
   const phase = config.phase ?? 0;
-  const t = time * speed + phase;
+  const animationPhase = time * speed + phase;
 
   const mesh = pieceGroup.getObjectByName('piece-mesh');
   if (!mesh) return;
 
-  switch (config.type) {
-    case 'spin': {
-      const axis = config.axis ?? [0, 1, 0];
-      const axisVec = new THREE.Vector3(axis[0], axis[1], axis[2]).normalize();
-      mesh.rotateOnAxis(axisVec, 0.02 * speed);
-      break;
-    }
-    case 'bob': {
-      // Sinusoidal up-down motion
-      mesh.position.y = Math.sin(t * 2) * 0.1 * amplitude;
-      break;
-    }
-    case 'pulse': {
-      // Scale oscillation
-      const s = 1.0 + Math.sin(t * 3) * 0.1 * amplitude;
-      mesh.scale.setScalar(s);
-      break;
-    }
-    case 'wobble': {
-      mesh.rotation.x = Math.sin(t * 2.5) * 0.15 * amplitude;
-      mesh.rotation.z = Math.cos(t * 2.5) * 0.15 * amplitude;
-      break;
-    }
-    case 'orbit': {
-      const radius = 0.2 * amplitude;
-      mesh.position.x = Math.cos(t * 2) * radius;
-      mesh.position.z = Math.sin(t * 2) * radius;
-      break;
-    }
-    case 'glow': {
-      // Pulse emissive intensity
-      if (mesh instanceof THREE.Mesh && mesh.material instanceof THREE.MeshStandardMaterial) {
-        mesh.material.emissiveIntensity = 0.3 + Math.sin(t * 3) * 0.3 * amplitude;
-      }
-      break;
-    }
-  }
+  pieceAnimationHandlers[config.type](mesh, config, animationPhase, speed, amplitude);
 }
 
 // ---------------------------------------------------------------------------
@@ -766,35 +766,31 @@ export function buildOrbitalStrike(
 /**
  * Handles the hexgrid 3d dispose Piece Group workflow.
  */
+function disposeMeshResources(mesh: THREE.Mesh): void {
+  if (!cachedGeometryInstances.has(mesh.geometry)) mesh.geometry.dispose();
+  const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+  for (const material of materials) material.dispose();
+}
+
+function disposeSpriteResources(sprite: THREE.Sprite): void {
+  sprite.material.map?.dispose();
+  sprite.material.dispose();
+}
+
+function disposeObjectResources(object: THREE.Object3D): void {
+  if (object instanceof THREE.Mesh) disposeMeshResources(object);
+  if (object instanceof THREE.Sprite) disposeSpriteResources(object);
+  if (object instanceof THREE.Points || object instanceof THREE.Line) {
+    object.geometry.dispose();
+    const material = Array.isArray(object.material)
+      ? object.material
+      : [object.material];
+    for (const entry of material) entry.dispose();
+  }
+}
+
 export function disposePieceGroup(group: THREE.Group): void {
-  group.traverse((obj) => {
-    if (obj instanceof THREE.Mesh) {
-      // Don't dispose cached geometries
-      if (!geometryCache.has(obj.geometry?.type ?? '')) {
-        obj.geometry?.dispose();
-      }
-      if (obj.material instanceof THREE.Material) {
-        obj.material.dispose();
-      } else if (Array.isArray(obj.material)) {
-        obj.material.forEach((m) => m.dispose());
-      }
-    }
-    if (obj instanceof THREE.Sprite) {
-      const material = obj.material as THREE.Material & {
-        map?: { dispose?: () => void } | null;
-      };
-      material.map?.dispose?.();
-      material.dispose();
-    }
-    if (obj instanceof THREE.Points) {
-      obj.geometry?.dispose();
-      (obj.material as THREE.Material).dispose();
-    }
-    if (obj instanceof THREE.LineLoop || obj instanceof THREE.Line) {
-      obj.geometry?.dispose();
-      (obj.material as THREE.Material).dispose();
-    }
-  });
+  group.traverse(disposeObjectResources);
 }
 
 // ---------------------------------------------------------------------------
@@ -815,55 +811,60 @@ export function applyCellState(
     fogExploredOpacity?: number;
   },
 ): void {
-  const mat = cellMesh.material as THREE.MeshStandardMaterial;
+  const material = cellMesh.material as THREE.MeshStandardMaterial;
+  applyCellColor(material, state);
+  applyFogState(material, state, config);
+  applyBorderState(cellBorder, state);
+  applyCellElevation(cellMesh, state.elevation);
+}
 
-  // Owner color
+function applyCellColor(
+  material: THREE.MeshStandardMaterial,
+  state: CellGameState
+): void {
   if (state.ownerColor) {
-    const intensity = state.ownerColorIntensity ?? 0.7;
-    const baseColor = mat.color.clone();
-    const ownerColor = new THREE.Color(state.ownerColor);
-    mat.color.lerpColors(baseColor, ownerColor, intensity);
+    const baseColor = material.color.clone();
+    material.color.lerpColors(
+      baseColor,
+      new THREE.Color(state.ownerColor),
+      state.ownerColorIntensity ?? 0.7
+    );
   }
+  if (state.terrainColor) material.color.set(state.terrainColor);
+}
 
-  // Terrain color override
-  if (state.terrainColor) {
-    mat.color.set(state.terrainColor);
+function applyFogState(
+  material: THREE.MeshStandardMaterial,
+  state: CellGameState,
+  config?: {
+    fogDimOpacity?: number;
+    fogHiddenOpacity?: number;
+    fogExploredOpacity?: number;
   }
+): void {
+  const styleByLevel = {
+    hidden: { opacity: config?.fogHiddenOpacity ?? 0.15, transparent: true },
+    dim: { opacity: config?.fogDimOpacity ?? 0.4, transparent: true },
+    explored: { opacity: config?.fogExploredOpacity ?? 0.65, transparent: true },
+    visible: { opacity: 1, transparent: false },
+  };
+  const style = styleByLevel[state.fogLevel ?? 'visible'];
+  material.opacity = style.opacity;
+  material.transparent = style.transparent;
+}
 
-  // Fog of war
-  switch (state.fogLevel) {
-    case 'hidden':
-      mat.opacity = config?.fogHiddenOpacity ?? 0.15;
-      mat.transparent = true;
-      break;
-    case 'dim':
-      mat.opacity = config?.fogDimOpacity ?? 0.4;
-      mat.transparent = true;
-      break;
-    case 'explored':
-      mat.opacity = config?.fogExploredOpacity ?? 0.65;
-      mat.transparent = true;
-      break;
-    case 'visible':
-    default:
-      mat.opacity = 1.0;
-      mat.transparent = false;
-      break;
-  }
+function applyBorderState(
+  cellBorder: THREE.LineLoop | null,
+  state: CellGameState
+): void {
+  if (!cellBorder || !state.border) return;
+  const borderColor = (cellBorder.material as THREE.LineBasicMaterial).color;
+  borderColor.set(state.border.color);
+  if (state.border.emissive) borderColor.offsetHSL(0, 0, 0.3);
+}
 
-  // Border color from state
-  if (cellBorder && state.border) {
-    const borderMat = cellBorder.material as THREE.LineBasicMaterial;
-    borderMat.color.set(state.border.color);
-    if (state.border.emissive) {
-      // Swap to emissive-capable material would be needed; for line we just brighten
-      borderMat.color.offsetHSL(0, 0, 0.3);
-    }
-  }
-
-  // Elevation
-  if (state.elevation && state.elevation > 0) {
-    const normal = cellMesh.position.clone().normalize();
-    cellMesh.position.copy(normal.multiplyScalar(cellMesh.position.length() + state.elevation));
-  }
+function applyCellElevation(cellMesh: THREE.Mesh, elevation?: number): void {
+  if (!elevation || elevation <= 0) return;
+  const normal = cellMesh.position.clone().normalize();
+  cellMesh.position.copy(normal.multiplyScalar(cellMesh.position.length() + elevation));
 }

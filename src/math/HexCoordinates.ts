@@ -1,5 +1,16 @@
 import { Vector3 } from './Vector3';
 
+const MAX_GENERATED_HEX_CELLS = 100_000;
+const MAX_GEODESIC_SUBDIVISIONS = 8;
+const MAX_GEODESIC_GRID_POINTS = 10 * MAX_GEODESIC_SUBDIVISIONS * MAX_GEODESIC_SUBDIVISIONS + 2;
+const MAX_HEALPIX_PIXELS = 1_000_000;
+
+function assertBoundedInteger(value: number, name: string, maximum: number): void {
+  if (!Number.isSafeInteger(value) || value < 0 || value > maximum) {
+    throw new RangeError(`${name} must be an integer between 0 and ${maximum}`);
+  }
+}
+
 
 
 export class Axial {
@@ -141,10 +152,17 @@ export class Axial {
   }
 
   range(radius: number): Axial[] {
-    const results: Axial[] = [];
+    assertBoundedInteger(radius, 'radius', MAX_GENERATED_HEX_CELLS);
+    const resultCount = 1 + 3 * radius * (radius + 1);
+    if (resultCount > MAX_GENERATED_HEX_CELLS) {
+      throw new RangeError(`Axial range exceeds ${MAX_GENERATED_HEX_CELLS} cells`);
+    }
+    const results = new Array<Axial>(resultCount);
+    let resultIndex = 0;
     for (let q = -radius; q <= radius; q++) {
       for (let r = Math.max(-radius, -q - radius); r <= Math.min(radius, -q + radius); r++) {
-        results.push(this.add(new Axial(q, r)));
+        results[resultIndex] = this.add(new Axial(q, r));
+        resultIndex += 1;
       }
     }
     return results;
@@ -173,14 +191,16 @@ export class Axial {
 
   lineTo(other: Axial): Axial[] {
     const dist = this.distanceTo(other);
-    const results: Axial[] = [];
-    if (dist === 0) return [this.clone()];
+    assertBoundedInteger(dist, 'distance', MAX_GENERATED_HEX_CELLS - 1);
+    const steps = dist;
+    if (steps === 0) return [this.clone()];
+    const results = new Array<Axial>(steps + 1);
     
     // Lerp on cube coordinates
     const start = this.toCube();
     const end = other.toCube();
-    for (let i = 0; i <= dist; i++) {
-        results.push(start.lerp(end, i / dist).toAxial());
+    for (let i = 0; i <= steps; i++) {
+        results[i] = start.lerp(end, i / steps).toAxial();
     }
     return results;
   }
@@ -303,10 +323,11 @@ export class Cube {
 
   lineTo(other: Cube): Cube[] {
       const dist = this.distanceTo(other);
-      const results: Cube[] = [];
+      assertBoundedInteger(dist, 'distance', MAX_GENERATED_HEX_CELLS - 1);
       if (dist === 0) return [this.clone()];
+      const results = new Array<Cube>(dist + 1);
       for (let i = 0; i <= dist; i++) {
-        results.push(this.lerp(other, i / dist));
+        results[i] = this.lerp(other, i / dist);
       }
       return results;
   }
@@ -370,6 +391,7 @@ export class GeodesicHexGrid {
   _hexIsPentagon: boolean[] = [];
 
   constructor(subdivisions: number = 3) {
+    assertBoundedInteger(subdivisions, 'subdivisions', MAX_GEODESIC_SUBDIVISIONS);
     this.subdivisions = subdivisions;
     this.generate();
   }
@@ -509,6 +531,9 @@ export class GeodesicHexGrid {
     const getIndex = (v: Vector3) => {
         const k = key(v);
         if (map.has(k)) return map.get(k)!;
+        if (vertices.length >= MAX_GEODESIC_SUBDIVISIONS * MAX_GEODESIC_SUBDIVISIONS * 10 + 12) {
+            throw new RangeError('Geodesic grid exceeds its vertex budget');
+        }
         const len = Math.sqrt(v.x*v.x + v.y*v.y + v.z*v.z);
         v.x/=len; v.y/=len; v.z/=len;
         const idx = vertices.length;
@@ -577,9 +602,7 @@ export class GeodesicHexGrid {
         const count = this._hexIsPentagon[i] ? 5 : 6;
         // Take nearest 'count' that are not self.
         // Note: this is a heuristic.
-        for (let j=1; j<=count && j<dists.length; j++) {
-            this.neighbors[i].push(dists[j].idx);
-        }
+        this.neighbors[i] = dists.slice(1, count + 1).map(({ idx }) => idx);
     }
   }
 
@@ -630,10 +653,16 @@ export class GeodesicHexGrid {
     
     while(queue.length > 0) {
         const {idx, dist} = queue.shift()!;
+        if (result.length >= MAX_GEODESIC_SUBDIVISIONS * MAX_GEODESIC_SUBDIVISIONS * 10 + 12) {
+            throw new RangeError('Hex range traversal exceeds its cell budget');
+        }
         result.push(idx);
         if (dist < range) {
             for (const n of this.neighbors[idx]) {
                 if (!visited.has(n)) {
+                    if (visited.size >= this.hexCenters.length) {
+                        throw new Error('Geodesic neighbor graph exceeds its vertex count');
+                    }
                     visited.add(n);
                     queue.push({idx: n, dist: dist+1});
                 }
@@ -660,6 +689,8 @@ export class HEALPixGrid {
   pixelArea: number;
 
   constructor(nside: number = 4) {
+    assertBoundedInteger(nside, 'nside', Math.floor(Math.sqrt(MAX_HEALPIX_PIXELS / 12)));
+    if (nside === 0) throw new RangeError('nside must be positive');
     this.nside = nside;
     this.npix = 12 * nside * nside;
     this.pixelArea = (4 * Math.PI) / this.npix;
@@ -766,8 +797,8 @@ export class HEALPixGrid {
   }
 
   getAllCenters(): Vector3[] {
-      const res = [];
-      for(let i=0; i<this.npix; i++) res.push(this.pixToVector(i));
+      const res = new Array<Vector3>(this.npix);
+      for(let i=0; i<this.npix; i++) res[i] = this.pixToVector(i);
       return res;
   }
 }
@@ -777,36 +808,52 @@ export class HEALPixGrid {
  */
 export function generateFlatHexGrid(config: { radius: number; width: number; height: number; flatTop?: boolean }) {
     const { radius, width, height, flatTop = true } = config;
-    const positions: {x:number,y:number}[] = [];
-    const axialCoords: Axial[] = [];
-    const neighbors: number[][] = [];
+    assertBoundedInteger(width, 'width', MAX_GENERATED_HEX_CELLS);
+    assertBoundedInteger(height, 'height', MAX_GENERATED_HEX_CELLS);
+    const totalCells = width * height;
+    if (!Number.isSafeInteger(totalCells) || totalCells > MAX_GENERATED_HEX_CELLS) {
+        throw new RangeError(`Flat grid exceeds ${MAX_GENERATED_HEX_CELLS} cells`);
+    }
+    if (!Number.isFinite(radius) || radius <= 0) {
+        throw new RangeError('radius must be a positive finite number');
+    }
+    const positions = new Array<{x:number,y:number}>(totalCells);
+    const axialCoords = new Array<Axial>(totalCells);
+    const neighbors = new Array<number[]>(totalCells);
     const map = new Map<string, number>();
     
     // Generate simple grid
     // For offset coords? width/height usually imply offset grid logic.
     const size = radius;
     
+    let cellIndex = 0;
     for (let r = 0; r < height; r++) {
         for (let q = 0; q < width; q++) {
             // Offset to axial
             const axial = Axial.fromOffset({col: q, row: r});
             const pos = axial.toPixel(size, flatTop);
             
-            positions.push(pos);
-            axialCoords.push(axial);
-            map.set(axial.toKey(), positions.length - 1);
+            positions[cellIndex] = pos;
+            axialCoords[cellIndex] = axial;
+            map.set(axial.toKey(), cellIndex);
+            cellIndex += 1;
         }
     }
     
     // Compute neighbors
     for (let i=0; i<axialCoords.length; i++) {
         const ax = axialCoords[i];
-        const nList = [];
+        const neighborIndices = new Array<number>(AXIAL_DIRECTIONS.length);
+        let neighborCount = 0;
         for (const nConf of ax.neighbors()) {
              const k = nConf.toKey();
-             if (map.has(k)) nList.push(map.get(k)!);
+             const neighborIndex = map.get(k);
+             if (neighborIndex !== undefined && neighborCount < AXIAL_DIRECTIONS.length) {
+                 neighborIndices[neighborCount] = neighborIndex;
+                 neighborCount += 1;
+             }
         }
-        neighbors.push(nList);
+        neighbors[i] = neighborIndices.slice(0, neighborCount);
     }
     
     return { positions, axialCoords, neighbors };

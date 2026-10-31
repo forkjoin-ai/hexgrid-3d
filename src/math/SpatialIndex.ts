@@ -1,5 +1,8 @@
 import { Vector2, Vector3 } from './Vector3';
 
+const MAX_SPATIAL_DIMENSIONS = 8;
+const MAX_SPATIAL_QUERY_CELLS = 10_000;
+
 type _Point = number[];
 
 export interface KDTreeResult<T> {
@@ -243,6 +246,12 @@ export class SpatialHashGrid<T> {
   private grid: Map<string, SpatialHashEntry<T>[]> = new Map();
 
   constructor(cellSize: number,  dimensions: number = 3) {
+    if (!Number.isFinite(cellSize) || cellSize <= 0) {
+      throw new RangeError('cellSize must be a positive finite number');
+    }
+    if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > MAX_SPATIAL_DIMENSIONS) {
+      throw new RangeError(`dimensions must be an integer between 1 and ${MAX_SPATIAL_DIMENSIONS}`);
+    }
     this.cellSize = cellSize;
     this.dimensions = dimensions;
   }
@@ -330,28 +339,42 @@ export class SpatialHashGrid<T> {
   }
 
   private keyFor(position: number[]): string {
-    const parts: number[] = [];
+    const parts = new Array<number>(this.dimensions);
     for (let i = 0; i < this.dimensions; i++) {
-      parts.push(Math.floor((position[i] ?? 0) / this.cellSize));
+      parts[i] = Math.floor((position[i] ?? 0) / this.cellSize);
     }
     return parts.join(',');
   }
 
   private nearbyKeys(position: number[], radius: number): string[] {
-    const mins: number[] = [];
-    const maxs: number[] = [];
+    if (!Number.isFinite(radius) || radius < 0) {
+      throw new RangeError('radius must be a non-negative finite number');
+    }
+    const mins = new Array<number>(this.dimensions);
+    const maxs = new Array<number>(this.dimensions);
+    let candidateCount = 1;
     for (let i = 0; i < this.dimensions; i++) {
       const val = position[i] ?? 0;
-      mins.push(Math.floor((val - radius) / this.cellSize));
-      maxs.push(Math.floor((val + radius) / this.cellSize));
+      mins[i] = Math.floor((val - radius) / this.cellSize);
+      maxs[i] = Math.floor((val + radius) / this.cellSize);
+      const span = maxs[i] - mins[i] + 1;
+      if (!Number.isSafeInteger(span) || span < 1 || candidateCount > MAX_SPATIAL_QUERY_CELLS / span) {
+        throw new RangeError(`Spatial query exceeds ${MAX_SPATIAL_QUERY_CELLS} cells`);
+      }
+      candidateCount *= span;
     }
 
-    const keys: string[] = [];
+    const keys = new Array<string>(candidateCount);
     const coords = new Array(this.dimensions).fill(0);
+    let keyCount = 0;
 
     const generate = (dim: number): void => {
       if (dim === this.dimensions) {
-        keys.push(coords.join(','));
+        if (keyCount >= candidateCount) {
+          throw new Error('Spatial query key count exceeded its computed bound');
+        }
+        keys[keyCount] = coords.join(',');
+        keyCount += 1;
         return;
       }
       for (let v = mins[dim]; v <= maxs[dim]; v++) {
@@ -361,6 +384,9 @@ export class SpatialHashGrid<T> {
     };
 
     generate(0);
+    if (keyCount !== candidateCount) {
+      throw new Error('Spatial query generated an incomplete cell range');
+    }
     return keys;
   }
 }

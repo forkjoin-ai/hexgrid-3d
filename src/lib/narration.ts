@@ -1,3 +1,5 @@
+import type { StatsTracker } from './stats-tracker';
+
 export interface NarrationMessage {
   generation: number;
   timestamp: string;
@@ -7,21 +9,28 @@ export interface NarrationMessage {
   sparkline?: string;
 }
 
+export type NarrationState = Readonly<Record<string, never>>;
+
 export class NarrationManager {
-  static getInstance(): any {
-    return {
-      subscribe: () => () => {},
-      getState: () => ({})
-    };
+  private static readonly instance = new NarrationManager();
+
+  private constructor() {}
+
+  static getInstance(): NarrationManager {
+    return NarrationManager.instance;
+  }
+
+  subscribe(_listener: (state: NarrationState) => void): () => void {
+    return () => {};
+  }
+
+  getState(): NarrationState {
+    return {};
   }
 }
 
 export class NarrationEngine {
-  private statsTracker: any;
-
-  constructor(statsTracker: any) {
-    this.statsTracker = statsTracker;
-  }
+  constructor(_statsTracker: StatsTracker) {}
 
   generateNarration(
     generation: number,

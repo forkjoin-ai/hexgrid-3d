@@ -14,10 +14,18 @@ interface DashQueryHandle {
   buffer: SharedArrayBuffer | ArrayBuffer;
 }
 
-export class DashAdapter {
-  private dash: any; // Will be typed when we link @buley/dash
+interface DashLiveQuery {
+  subscribe(listener: (handle: DashQueryHandle) => void): unknown;
+}
 
-  constructor(dashInstance: any) {
+interface DashInstance {
+  liveQueryPtr?: (statement: string) => DashLiveQuery;
+}
+
+export class DashAdapter {
+  private dash: DashInstance;
+
+  constructor(dashInstance: DashInstance) {
     this.dash = dashInstance;
   }
 
@@ -27,7 +35,7 @@ export class DashAdapter {
    * @param query The vector search query
    * @param gridInstance The WASM instance of the HexGrid
    */
-  bindSemanticSearch(query: string,  _particleSystem: any) {
+  bindSemanticSearch(query: string, _particleSystem: unknown): void {
     logger.log('[DashAdapter] Binding semantic search:', query);
     
     // Hypothetical Zero-Copy API from Dash 2.0
