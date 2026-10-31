@@ -11,6 +11,8 @@ export const metadata = {
 export default function DocsPage() {
   return (
     <div
+      itemScope
+      itemType="https://schema.org/TechArticle"
       className="container"
       style={{ paddingTop: '4rem',  paddingBottom: '4rem' }}
     >

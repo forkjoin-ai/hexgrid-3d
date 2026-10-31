@@ -93,8 +93,7 @@ When<World>(
         id: 'bare-1',
         type: 'photo',
         imageUrl: 'https://img.example/bare.jpg',
-        data: null,
-      } as unknown as GridItem<Photo>)
+      })
     );
   }
 );
@@ -121,8 +120,7 @@ When<World>(
       gridItemToPhoto({
         id: 'bare-2',
         type: 'photo',
-        data: null,
-      } as unknown as GridItem<Photo>)
+      })
     );
   }
 );

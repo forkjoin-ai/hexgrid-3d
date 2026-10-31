@@ -79,7 +79,7 @@ impl KDTree {
 
     /// Find k nearest neighbors
     pub fn k_nearest(&self, query: (f32, f32), k: usize) -> Vec<(usize, f32)> {
-        if self.nodes.is_empty() {
+        if self.nodes.is_empty() || k == 0 {
             return Vec::new();
         }
 
@@ -105,14 +105,7 @@ impl KDTree {
         let dist_sq = dx * dx + dy * dy;
         let dist = dist_sq.sqrt();
 
-        // Check if this node is a candidate
-        if best.len() < k {
-            best.push((node.data_index, dist));
-        } else if dist < best.last().unwrap().1 {
-            best.pop();
-            best.push((node.data_index, dist));
-            best.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        }
+        Self::consider_candidate(node, dist, k, best);
 
         // Determine which side to search first
         let diff = query[axis] - node.point[axis];
@@ -122,22 +115,49 @@ impl KDTree {
             (node.right, node.left)
         };
 
-        // Search first side
-        if let Some(child) = first {
-            self.k_nearest_recursive(child, query, k, depth + 1, best);
-        }
+        self.search_child(first, query, k, depth + 1, best);
 
         // Check if we need to search the other side
         let worst_dist = if best.len() < k {
             f32::MAX
         } else {
-            best.last().unwrap().1
+            best.last().map_or(f32::MAX, |last| last.1)
         };
 
         if diff.abs() < worst_dist {
-            if let Some(child) = second {
-                self.k_nearest_recursive(child, query, k, depth + 1, best);
-            }
+            self.search_child(second, query, k, depth + 1, best);
+        }
+    }
+
+    fn search_child(
+        &self,
+        child: Option<usize>,
+        query: [f32; 2],
+        k: usize,
+        depth: usize,
+        best: &mut Vec<(usize, f32)>,
+    ) {
+        if let Some(child) = child {
+            self.k_nearest_recursive(child, query, k, depth, best);
+        }
+    }
+
+    fn consider_candidate(
+        node: &KDNode,
+        distance: f32,
+        k: usize,
+        best: &mut Vec<(usize, f32)>,
+    ) {
+        if best.len() < k {
+            best.push((node.data_index, distance));
+            best.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        } else if best
+            .last()
+            .is_some_and(|last| distance < last.1)
+        {
+            best.pop();
+            best.push((node.data_index, distance));
+            best.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         }
     }
 
@@ -163,28 +183,35 @@ impl KDTree {
         let node = &self.nodes[node_idx];
         let axis = depth % self.dimension;
 
-        // Check if this point is within radius
-        let dx = center[0] - node.point[0];
-        let dy = center[1] - node.point[1];
-        let dist_sq = dx * dx + dy * dy;
-
-        if dist_sq <= radius * radius {
+        if Self::point_within_radius(center, node.point, radius) {
             results.push(node.data_index);
         }
 
-        // Check which children to search
         let diff = center[axis] - node.point[axis];
-
-        // Search side containing query point
-        if diff < radius {
-            if let Some(child) = node.left {
-                self.range_query_recursive(child, center, radius, depth + 1, results);
-            }
+        if diff <= radius {
+            self.search_range_child(node.left, center, radius, depth + 1, results);
         }
-        if diff > -radius {
-            if let Some(child) = node.right {
-                self.range_query_recursive(child, center, radius, depth + 1, results);
-            }
+        if diff >= -radius {
+            self.search_range_child(node.right, center, radius, depth + 1, results);
+        }
+    }
+
+    fn point_within_radius(center: [f32; 2], point: [f32; 2], radius: f32) -> bool {
+        let dx = center[0] - point[0];
+        let dy = center[1] - point[1];
+        dx * dx + dy * dy <= radius * radius
+    }
+
+    fn search_range_child(
+        &self,
+        child: Option<usize>,
+        center: [f32; 2],
+        radius: f32,
+        depth: usize,
+        results: &mut Vec<usize>,
+    ) {
+        if let Some(child) = child {
+            self.range_query_recursive(child, center, radius, depth, results);
         }
     }
 }

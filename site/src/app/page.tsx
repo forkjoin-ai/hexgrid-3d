@@ -4,7 +4,7 @@ import Link from 'next/link';
  * Renders the Home Page view.
  */
 export default function HomePage() {
-  return (<main>
+  return (<main itemScope itemType="https://schema.org/WebPage">
       {/* Hero Section */}
       <section className="hero">
         <h1>HexGrid 3D</h1>

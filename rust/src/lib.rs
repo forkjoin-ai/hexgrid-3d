@@ -131,6 +131,23 @@ pub struct HexGridWasm {
     rng: rand::rngs::SmallRng,
 }
 
+fn neighbor_indices_for(width: usize, height: usize, x: usize, y: usize) -> [i32; 6] {
+    let directions = if y % 2 == 1 {
+        [(1, 0), (0, -1), (-1, -1), (-1, 0), (-1, 1), (0, 1)]
+    } else {
+        [(1, 0), (1, -1), (0, -1), (-1, 0), (0, 1), (1, 1)]
+    };
+    let mut neighbors = [-1i32; 6];
+    for (index, (dx, dy)) in directions.iter().enumerate() {
+        let next_x = x as i32 + dx;
+        let next_y = y as i32 + dy;
+        if next_x >= 0 && next_x < width as i32 && next_y >= 0 && next_y < height as i32 {
+            neighbors[index] = (next_y as usize * width + next_x as usize) as i32;
+        }
+    }
+    neighbors
+}
+
 #[wasm_bindgen]
 impl HexGridWasm {
     /// Create a new hexgrid
@@ -140,32 +157,11 @@ impl HexGridWasm {
         let mut cells = Vec::with_capacity(size);
         let mut neighbor_indices = Vec::with_capacity(size);
         
-        // Initialize cells and precompute neighbors
+        // Initialize cells and precompute neighbors.
         for y in 0..height {
             for x in 0..width {
                 cells.push(CellState::default());
-                
-                // Compute neighbor indices (handles odd-r offset coordinates)
-                let offset = if y % 2 == 1 { 1i32 } else { 0i32 };
-                let mut neighbors = [-1i32; 6];
-                
-                // Direction offsets for odd-r offset coordinates
-                let dirs = if y % 2 == 1 {
-                    [(1, 0), (0, -1), (-1, -1), (-1, 0), (-1, 1), (0, 1)]
-                } else {
-                    [(1, 0), (1, -1), (0, -1), (-1, 0), (0, 1), (1, 1)]
-                };
-                
-                for (i, (dx, dy)) in dirs.iter().enumerate() {
-                    let nx = x as i32 + dx;
-                    let ny = y as i32 + dy;
-                    
-                    if nx >= 0 && nx < width as i32 && ny >= 0 && ny < height as i32 {
-                        neighbors[i] = (ny as usize * width + nx as usize) as i32;
-                    }
-                }
-                
-                neighbor_indices.push(neighbors);
+                neighbor_indices.push(neighbor_indices_for(width, height, x, y));
             }
         }
         
@@ -225,73 +221,95 @@ impl HexGridWasm {
     /// Step the infection simulation
     #[wasm_bindgen]
     pub fn step_infection(&mut self, infection_rate: f32, infection_threshold: f32) -> Vec<u32> {
-        let mut changed = Vec::new();
-        
-        // Phase 1: Spread infection from borders
+        self.spread_infection(infection_rate);
+        let changed = self.convert_infected_cells(infection_threshold);
+        self.decay_inactive_infection();
+        changed
+    }
+
+    fn spread_infection(&mut self, infection_rate: f32) {
         for i in 0..self.cells.len() {
             let cell = self.cells[i];
-            if cell.owner == 0 { continue; }
-            
-            let neighbors = &self.neighbor_indices[i];
-            for &neighbor_idx in neighbors.iter() {
-                if neighbor_idx < 0 { continue; }
-                let ni = neighbor_idx as usize;
-                let neighbor = &self.cells[ni];
-                
-                // Can infect if: different owner and has population
-                if neighbor.owner != cell.owner && cell.population > 0.0 {
-                    // Calculate infection power
-                    let power = cell.population * infection_rate;
-                    let resistance = (neighbor.resistance + neighbor.population).max(0.1);
-                    let infection_delta = power / resistance;
-                    
-                    if let Some(target) = self.cells.get_mut(ni) {
-                        if target.infected_by == 0 || target.infected_by == cell.owner {
-                            target.infected_by = cell.owner;
-                            target.infection += infection_delta;
-                        }
-                    }
-                }
+            if cell.owner == 0 {
+                continue;
+            }
+
+            for neighbor_offset in 0..self.neighbor_indices[i].len() {
+                let neighbor_idx = self.neighbor_indices[i][neighbor_offset];
+                self.spread_to_neighbor(cell, neighbor_idx, infection_rate);
             }
         }
-        
-        // Phase 2: Convert fully infected cells
+    }
+
+    fn spread_to_neighbor(
+        &mut self,
+        source: CellState,
+        neighbor_idx: i32,
+        infection_rate: f32,
+    ) {
+        if neighbor_idx < 0 || source.population <= 0.0 {
+            return;
+        }
+
+        let neighbor_idx = neighbor_idx as usize;
+        let Some(neighbor) = self.cells.get(neighbor_idx) else {
+            return;
+        };
+        if neighbor.owner == source.owner {
+            return;
+        }
+
+        let infection_delta = source.population * infection_rate
+            / (neighbor.resistance + neighbor.population).max(0.1);
+        let Some(target) = self.cells.get_mut(neighbor_idx) else {
+            return;
+        };
+        if target.infected_by != 0 && target.infected_by != source.owner {
+            return;
+        }
+
+        target.infected_by = source.owner;
+        target.infection += infection_delta;
+    }
+
+    fn convert_infected_cells(&mut self, infection_threshold: f32) -> Vec<u32> {
+        let mut changed = Vec::new();
         for i in 0..self.cells.len() {
             let cell = &self.cells[i];
-            if cell.infection >= infection_threshold && cell.infected_by != 0 {
-                let new_owner = cell.infected_by;
-                let old_owner = cell.owner;
-                
-                if let Some(target) = self.cells.get_mut(i) {
-                    // Update territory counts
-                    if old_owner != 0 {
-                        *self.territory_counts.entry(old_owner).or_insert(0) -= 1;
-                    }
-                    if new_owner != 0 {
-                        *self.territory_counts.entry(new_owner).or_insert(0) += 1;
-                    }
-                    
-                    target.owner = new_owner;
-                    target.infection = 0.0;
-                    target.infected_by = 0;
-                    target.population = 1.0;
-                }
-                
-                changed.push(i as u32);
+            if cell.infection < infection_threshold || cell.infected_by == 0 {
+                continue;
             }
-        }
-        
-        // Phase 3: Decay infection on cells that aren't being actively infected
-        for cell in self.cells.iter_mut() {
-            if cell.infected_by == 0 && cell.infection > 0.0 {
-                cell.infection *= 0.9;
-                if cell.infection < 0.01 {
-                    cell.infection = 0.0;
-                }
+
+            let new_owner = cell.infected_by;
+            let old_owner = cell.owner;
+
+            if old_owner != 0 {
+                *self.territory_counts.entry(old_owner).or_insert(0) -= 1;
             }
+            *self.territory_counts.entry(new_owner).or_insert(0) += 1;
+
+            let target = &mut self.cells[i];
+            target.owner = new_owner;
+            target.infection = 0.0;
+            target.infected_by = 0;
+            target.population = 1.0;
+            changed.push(i as u32);
         }
-        
+
         changed
+    }
+
+    fn decay_inactive_infection(&mut self) {
+        for cell in self.cells.iter_mut() {
+            if cell.infected_by != 0 || cell.infection <= 0.0 {
+                continue;
+            }
+
+            cell.infection *= 0.9;
+            if cell.infection < 0.01 {
+                cell.infection = 0.0;
+            }
+        }
     }
 
     /// Find connected components for a given owner
@@ -373,45 +391,69 @@ impl HexGridWasm {
             in_open.remove(&current);
             
             if current == end {
-                // Reconstruct path
-                let mut path = Vec::new();
-                let mut curr = current;
-                path.push(curr as u32);
-                
-                while let Some(&prev) = came_from.get(&curr) {
-                    path.push(prev as u32);
-                    curr = prev;
-                }
-                
-                path.reverse();
-                return path;
+                return Self::reconstruct_path(&came_from, current);
             }
             
-            for &neighbor_idx in self.neighbor_indices[current].iter() {
-                if neighbor_idx < 0 { continue; }
-                let ni = neighbor_idx as usize;
-                
-                // Skip if owner doesn't match (0 = any)
-                if owner_filter != 0 && self.cells[ni].owner != owner_filter {
-                    continue;
-                }
-                
-                let tentative_g = g_score.get(&current).copied().unwrap_or(i32::MAX) + 1;
-                
-                if tentative_g < g_score.get(&ni).copied().unwrap_or(i32::MAX) {
-                    came_from.insert(ni, current);
-                    g_score.insert(ni, tentative_g);
-                    
-                    if !in_open.contains(&ni) {
-                        let f_score = tentative_g + self.heuristic(ni, end);
-                        open_set.push(std::cmp::Reverse((f_score, ni)));
-                        in_open.insert(ni);
-                    }
-                }
-            }
+            self.relax_path_neighbors(
+                current,
+                end,
+                owner_filter,
+                &mut open_set,
+                &mut came_from,
+                &mut g_score,
+                &mut in_open,
+            );
         }
         
         Vec::new() // No path found
+    }
+
+    fn relax_path_neighbors(
+        &self,
+        current: usize,
+        end: usize,
+        owner_filter: u8,
+        open_set: &mut std::collections::BinaryHeap<std::cmp::Reverse<(i32, usize)>>,
+        came_from: &mut HashMap<usize, usize>,
+        g_score: &mut HashMap<usize, i32>,
+        in_open: &mut HashSet<usize>,
+    ) {
+        for &neighbor_idx in self.neighbor_indices[current].iter() {
+            if neighbor_idx < 0 {
+                continue;
+            }
+            let neighbor = neighbor_idx as usize;
+
+            // Skip if owner doesn't match (0 = any).
+            if owner_filter != 0 && self.cells[neighbor].owner != owner_filter {
+                continue;
+            }
+
+            let tentative_g = g_score.get(&current).copied().unwrap_or(i32::MAX) + 1;
+            if tentative_g >= g_score.get(&neighbor).copied().unwrap_or(i32::MAX) {
+                continue;
+            }
+
+            came_from.insert(neighbor, current);
+            g_score.insert(neighbor, tentative_g);
+
+            if !in_open.contains(&neighbor) {
+                let f_score = tentative_g + self.heuristic(neighbor, end);
+                open_set.push(std::cmp::Reverse((f_score, neighbor)));
+                in_open.insert(neighbor);
+            }
+        }
+    }
+
+    fn reconstruct_path(came_from: &HashMap<usize, usize>, end: usize) -> Vec<u32> {
+        let mut path = vec![end as u32];
+        let mut current = end;
+        while let Some(&previous) = came_from.get(&current) {
+            path.push(previous as u32);
+            current = previous;
+        }
+        path.reverse();
+        path
     }
 
     fn heuristic(&self, from: usize, to: usize) -> i32 {
@@ -484,100 +526,123 @@ impl HexGridWasm {
     /// Run K-means clustering on cell positions
     #[wasm_bindgen]
     pub fn kmeans_cluster(&mut self, k: usize, iterations: usize) -> Vec<u32> {
-        let mut positions: Vec<(f32, f32)> = Vec::new();
-        let mut cell_indices: Vec<usize> = Vec::new();
-        
-        // Collect all owned cells
-        for i in 0..self.cells.len() {
-            if self.cells[i].owner != 0 {
-                let x = (i % self.width) as f32;
-                let y = (i / self.width) as f32;
-                positions.push((x, y));
-                cell_indices.push(i);
-            }
-        }
-        
+        let (positions, cell_indices) = self.owned_cell_positions();
         if positions.is_empty() || k == 0 {
             return vec![0; self.cells.len()];
         }
-        
-        // Initialize centroids using k-means++
-        let mut centroids = Vec::with_capacity(k);
-        let first_idx = self.rng.gen_range(0..positions.len());
-        centroids.push(positions[first_idx]);
-        
-        for _ in 1..k {
-            let mut distances: Vec<f32> = positions.iter().map(|p| {
-                centroids.iter()
-                    .map(|c| {
-                        let dx = p.0 - c.0;
-                        let dy = p.1 - c.1;
-                        dx * dx + dy * dy
-                    })
-                    .fold(f32::MAX, f32::min)
-            }).collect();
-            
-            let total: f32 = distances.iter().sum();
-            if total == 0.0 { break; }
-            
-            let mut target = self.rng.gen::<f32>() * total;
-            for (i, &d) in distances.iter().enumerate() {
-                target -= d;
-                if target <= 0.0 {
-                    centroids.push(positions[i]);
-                    break;
-                }
-            }
-        }
-        
-        // Run iterations
+
+        let mut centroids = self.initialize_kmeans_centroids(&positions, k);
         let mut assignments = vec![0usize; positions.len()];
-        
         for _ in 0..iterations {
-            // Assign points to nearest centroid
-            for (i, p) in positions.iter().enumerate() {
-                let mut min_dist = f32::MAX;
-                let mut best_cluster = 0;
-                
-                for (j, c) in centroids.iter().enumerate() {
-                    let dx = p.0 - c.0;
-                    let dy = p.1 - c.1;
-                    let dist = dx * dx + dy * dy;
-                    
-                    if dist < min_dist {
-                        min_dist = dist;
-                        best_cluster = j;
-                    }
-                }
-                
-                assignments[i] = best_cluster;
-            }
-            
-            // Update centroids
-            let mut sums = vec![(0.0f32, 0.0f32); k];
-            let mut counts = vec![0usize; k];
-            
-            for (i, &cluster) in assignments.iter().enumerate() {
-                sums[cluster].0 += positions[i].0;
-                sums[cluster].1 += positions[i].1;
-                counts[cluster] += 1;
-            }
-            
-            for (j, c) in centroids.iter_mut().enumerate() {
-                if counts[j] > 0 {
-                    c.0 = sums[j].0 / counts[j] as f32;
-                    c.1 = sums[j].1 / counts[j] as f32;
-                }
-            }
+            assignments = Self::assign_kmeans_clusters(&positions, &centroids);
+            Self::update_kmeans_centroids(&positions, &assignments, &mut centroids, k);
         }
-        
-        // Return cluster assignments for all cells
+
         let mut result = vec![0u32; self.cells.len()];
         for (i, &cell_idx) in cell_indices.iter().enumerate() {
             result[cell_idx] = assignments[i] as u32;
         }
-        
         result
+    }
+
+    fn owned_cell_positions(&self) -> (Vec<(f32, f32)>, Vec<usize>) {
+        let mut positions = Vec::new();
+        let mut cell_indices = Vec::new();
+        for (index, cell) in self.cells.iter().enumerate() {
+            if cell.owner == 0 {
+                continue;
+            }
+            positions.push(((index % self.width) as f32, (index / self.width) as f32));
+            cell_indices.push(index);
+        }
+        (positions, cell_indices)
+    }
+
+    fn initialize_kmeans_centroids(
+        &mut self,
+        positions: &[(f32, f32)],
+        k: usize,
+    ) -> Vec<(f32, f32)> {
+        let mut centroids = Vec::with_capacity(k);
+        let first_index = self.rng.gen_range(0..positions.len());
+        centroids.push(positions[first_index]);
+
+        for _ in 1..k {
+            let distances: Vec<f32> = positions
+                .iter()
+                .map(|position| {
+                    centroids
+                        .iter()
+                        .map(|centroid| {
+                            let dx = position.0 - centroid.0;
+                            let dy = position.1 - centroid.1;
+                            dx * dx + dy * dy
+                        })
+                        .fold(f32::MAX, f32::min)
+                })
+                .collect();
+            let total: f32 = distances.iter().sum();
+            if total == 0.0 {
+                break;
+            }
+
+            let mut target = self.rng.gen::<f32>() * total;
+            for (index, distance) in distances.iter().enumerate() {
+                target -= *distance;
+                if target <= 0.0 {
+                    centroids.push(positions[index]);
+                    break;
+                }
+            }
+        }
+        centroids
+    }
+
+    fn assign_kmeans_clusters(
+        positions: &[(f32, f32)],
+        centroids: &[(f32, f32)],
+    ) -> Vec<usize> {
+        positions
+            .iter()
+            .map(|position| {
+                let mut min_distance = f32::MAX;
+                let mut best_cluster = 0;
+                for (index, centroid) in centroids.iter().enumerate() {
+                    let dx = position.0 - centroid.0;
+                    let dy = position.1 - centroid.1;
+                    let distance = dx * dx + dy * dy;
+                    if distance < min_distance {
+                        min_distance = distance;
+                        best_cluster = index;
+                    }
+                }
+                best_cluster
+            })
+            .collect()
+    }
+
+    fn update_kmeans_centroids(
+        positions: &[(f32, f32)],
+        assignments: &[usize],
+        centroids: &mut [(f32, f32)],
+        k: usize,
+    ) {
+        let mut sums = vec![(0.0f32, 0.0f32); k];
+        let mut counts = vec![0usize; k];
+        for (index, &cluster) in assignments.iter().enumerate() {
+            sums[cluster].0 += positions[index].0;
+            sums[cluster].1 += positions[index].1;
+            counts[cluster] += 1;
+        }
+
+        for (index, centroid) in centroids.iter_mut().enumerate() {
+            let count = counts[index];
+            if count == 0 {
+                continue;
+            }
+            centroid.0 = sums[index].0 / count as f32;
+            centroid.1 = sums[index].1 / count as f32;
+        }
     }
 
     /// Get size of grid

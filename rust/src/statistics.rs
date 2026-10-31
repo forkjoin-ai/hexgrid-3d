@@ -286,15 +286,21 @@ pub fn kl_divergence(p: &[f64], q: &[f64]) -> f64 {
     }
     
     let mut divergence = 0.0;
-    for (i, &pi) in p.iter().enumerate() {
-        if pi > 0.0 && q[i] > 0.0 {
-            let p_norm = pi / p_sum;
-            let q_norm = q[i] / q_sum;
-            divergence += p_norm * (p_norm / q_norm).ln();
-        }
+    for (&pi, &qi) in p.iter().zip(q.iter()) {
+        divergence += kl_term(pi, qi, p_sum, q_sum);
     }
     
     divergence
+}
+
+fn kl_term(pi: f64, qi: f64, p_sum: f64, q_sum: f64) -> f64 {
+    if !(pi > 0.0 && qi > 0.0) {
+        return 0.0;
+    }
+
+    let p_norm = pi / p_sum;
+    let q_norm = qi / q_sum;
+    p_norm * (p_norm / q_norm).ln()
 }
 
 /// Compute Jensen-Shannon divergence (symmetric)
