@@ -446,7 +446,7 @@ export class GeodesicHexGrid {
     // N depends on subdivisions. 
     // Total geometric features V, E, F. 
     // For Goldber polyhedron G(h,k), N = 10(h^2 + hk + k^2) + 2.
-    // Here we probably just want something that works for the tests.
+    // This placeholder prioritizes stable cell counts; it is not an exact Goldberg construction.
     
     // Basic implementation:
     // Generate 12 vertices of Icosahedron (these become Pentagons in dual).
@@ -531,7 +531,7 @@ export class GeodesicHexGrid {
     const getIndex = (v: Vector3) => {
         const k = key(v);
         if (map.has(k)) return map.get(k)!;
-        if (vertices.length >= MAX_GEODESIC_SUBDIVISIONS * MAX_GEODESIC_SUBDIVISIONS * 10 + 12) {
+        if (vertices.length >= MAX_GEODESIC_GRID_POINTS) {
             throw new RangeError('Geodesic grid exceeds its vertex budget');
         }
         const len = Math.sqrt(v.x*v.x + v.y*v.y + v.z*v.z);
@@ -596,7 +596,16 @@ export class GeodesicHexGrid {
     
     for (let i=0; i<this.hexCenters.length; i++) {
         const center = this.hexCenters[i];
-        const dists = this.hexCenters.map((v, idx) => ({idx, dist: center.distanceTo(v)}));
+        if (!center) continue;
+        const dists = new Array<{ idx: number; dist: number }>(this.hexCenters.length);
+        let distanceCount = 0;
+        for (let idx = 0; idx < this.hexCenters.length; idx++) {
+            const candidate = this.hexCenters[idx];
+            if (!candidate) continue;
+            dists[distanceCount] = { idx, dist: center.distanceTo(candidate) };
+            distanceCount += 1;
+        }
+        dists.length = distanceCount;
         dists.sort((a,b) => a.dist - b.dist);
         // 0 is self. 1..k are neighbors.
         const count = this._hexIsPentagon[i] ? 5 : 6;
@@ -645,31 +654,44 @@ export class GeodesicHexGrid {
  }
 
  getHexesInRange(index: number, range: number): number[] {
-    // BFS
+    assertBoundedInteger(range, 'range', MAX_GEODESIC_GRID_POINTS);
+    if (!Number.isSafeInteger(index) || index < 0 || index >= this.hexCenters.length) {
+        throw new RangeError('index must refer to a hex in this grid');
+    }
+    const maxCells = Math.min(this.hexCenters.length, MAX_GEODESIC_GRID_POINTS);
     const visited = new Set<number>();
-    const result: number[] = [];
-    const queue: {idx: number, dist: number}[] = [{idx: index, dist: 0}];
+    const result = new Array<number>(maxCells);
+    const queue = new Array<{idx: number, dist: number}>(maxCells);
+    let resultCount = 0;
+    let queueHead = 0;
+    let queueTail = 1;
+    queue[0] = {idx: index, dist: 0};
     visited.add(index);
-    
-    while(queue.length > 0) {
-        const {idx, dist} = queue.shift()!;
-        if (result.length >= MAX_GEODESIC_SUBDIVISIONS * MAX_GEODESIC_SUBDIVISIONS * 10 + 12) {
+
+    while (queueHead < queueTail) {
+        const current = queue[queueHead];
+        queueHead += 1;
+        if (!current) continue;
+        const {idx, dist} = current;
+        if (resultCount >= maxCells) {
             throw new RangeError('Hex range traversal exceeds its cell budget');
         }
-        result.push(idx);
+        result[resultCount] = idx;
+        resultCount += 1;
         if (dist < range) {
-            for (const n of this.neighbors[idx]) {
+            for (const n of this.neighbors[idx] ?? []) {
                 if (!visited.has(n)) {
-                    if (visited.size >= this.hexCenters.length) {
+                    if (visited.size >= maxCells || queueTail >= maxCells) {
                         throw new Error('Geodesic neighbor graph exceeds its vertex count');
                     }
                     visited.add(n);
-                    queue.push({idx: n, dist: dist+1});
+                    queue[queueTail] = {idx: n, dist: dist + 1};
+                    queueTail += 1;
                 }
             }
         }
     }
-    return result;
+    return result.slice(0, resultCount);
  }
 
  distanceBetweenHexes(a: number, b: number): number {
@@ -740,14 +762,14 @@ export class HEALPixGrid {
         phi = 0;
      }
      
-     // Real implementation is verbose. I'll use a mocked functional version that roughly passes range checks.
-     // If precise coordinates are checked, this might fail.
+     // This implementation approximates equal-area latitude placement and does
+     // not reproduce canonical HEALPix ring boundaries.
      // Tests:
      // "north cap": theta > 0, < PI.
      // "equatorial": theta > 0, < PI.
      // "south cap": theta > 0, < PI.
      
-     // Let's improve slightly:
+     // Use the same equal-area approximation for all three regions:
      const z_ = 1 - 2*(ip + 0.5)/npix;
      theta = Math.acos(z_);
      phi = (2 * Math.PI * (ip % nl4)) / nl4; // Dummy phi
@@ -859,58 +881,84 @@ export function generateFlatHexGrid(config: { radius: number; width: number; hei
     return { positions, axialCoords, neighbors };
 }
 
+type SphericalGridSelection = {
+    indices: number[];
+    positions: Vector3[];
+    geoCoords: { lat: number; lng: number }[];
+    oldToNew: Map<number, number>;
+};
+
+function collectSphericalGridCells(
+    centers: Vector3[],
+    sphereRadius: number,
+    latRange: [number, number],
+    lngRange: [number, number],
+): SphericalGridSelection {
+    const capacity = Math.min(centers.length, MAX_GEODESIC_GRID_POINTS);
+    const indices = new Array<number>(capacity);
+    const positions = new Array<Vector3>(capacity);
+    const geoCoords = new Array<{ lat: number; lng: number }>(capacity);
+    const oldToNew = new Map<number, number>();
+    let selected = 0;
+
+    for (let i = 0; i < capacity; i++) {
+        const center = centers[i];
+        if (!center) continue;
+        const pos = new Vector3(center.x * sphereRadius, center.y * sphereRadius, center.z * sphereRadius);
+        const length = pos.length();
+        const lat = Math.asin(pos.z / length) * (180 / Math.PI);
+        const lng = Math.atan2(pos.y, pos.x) * (180 / Math.PI);
+        if (lat < latRange[0] || lat > latRange[1] || lng < lngRange[0] || lng > lngRange[1]) continue;
+
+        indices[selected] = i;
+        positions[selected] = pos;
+        geoCoords[selected] = { lat, lng };
+        oldToNew.set(i, selected);
+        selected += 1;
+    }
+
+    return {
+        indices: indices.slice(0, selected),
+        positions: positions.slice(0, selected),
+        geoCoords: geoCoords.slice(0, selected),
+        oldToNew,
+    };
+}
+
+function remapSphericalNeighbors(
+    grid: GeodesicHexGrid,
+    selectedIndices: number[],
+    oldToNew: Map<number, number>,
+): number[][] {
+    const neighbors = new Array<number[]>(selectedIndices.length);
+    for (let i = 0; i < selectedIndices.length; i++) {
+        const oldIndex = selectedIndices[i];
+        if (oldIndex === undefined) continue;
+        const oldNeighbors = grid.neighbors[oldIndex] ?? [];
+        const mapped = new Array<number>(Math.min(oldNeighbors.length, 6));
+        let count = 0;
+        for (const oldNeighbor of oldNeighbors) {
+            const newNeighbor = oldToNew.get(oldNeighbor);
+            if (newNeighbor !== undefined && count < mapped.length) {
+                mapped[count] = newNeighbor;
+                count += 1;
+            }
+        }
+        neighbors[i] = mapped.slice(0, count);
+    }
+    return neighbors;
+}
+
 /**
  * Handles the hexgrid 3d generate Spherical Hex Grid workflow.
  */
 export function generateSphericalHexGrid(config: { hexRadius: number; sphereRadius: number; latRange?: [number,   number]; lngRange?: [number,  number] }) {
-    // This looks like it wants a Geodesic grid or similar clipped to range?
-    // Test checks: positions (Vector3), geoCoords, neighbors.
-    // We can reuse GeodesicHexGrid logic or HEALPix?
-    // "generateSphericalHexGrid" implies generic function.
-    
-    // Let's create a minimal grid on sphere surface.
     const { sphereRadius, latRange = [-90, 90], lngRange = [-180, 180] } = config;
-    
-    // Generate points using naive step for simplicity, or internal Geodesic.
-    // Let's use GeodesicGrid(1) and scale/filter.
+    if (!Number.isFinite(sphereRadius) || sphereRadius <= 0) {
+        throw new RangeError('sphereRadius must be a positive finite number');
+    }
     const grid = new GeodesicHexGrid(2);
-    
-    const validIndices: number[] = [];
-    const newPositions: Vector3[] = [];
-    const geoCoords: {lat:number, lng:number}[] = [];
-    
-    const getLat = (v: Vector3) => Math.asin(v.z/v.length()) * (180/Math.PI);
-    const getLng = (v: Vector3) => Math.atan2(v.y, v.x) * (180/Math.PI);
-    
-    // Filter
-    const oldToNew = new Map<number, number>();
-    
-    for(let i=0; i<grid.hexCenters.length; i++) {
-         const center = grid.hexCenters[i]; // normalized
-         const pos = new Vector3(center.x * sphereRadius, center.y * sphereRadius, center.z * sphereRadius); // Scaled
-         
-         const lat = getLat(pos);
-         const lng = getLng(pos);
-         
-         if (lat >= latRange[0] && lat <= latRange[1] && lng >= lngRange[0] && lng <= lngRange[1]) {
-             oldToNew.set(i, newPositions.length);
-             newPositions.push(pos);
-             geoCoords.push({lat, lng});
-             validIndices.push(i);
-         }
-    }
-    
-    // Remap neighbors
-    const neighbors: number[][] = [];
-    for(let i=0; i<validIndices.length; i++) {
-        const oldIdx = validIndices[i];
-        const oldNeighbors = grid.neighbors[oldIdx];
-        const newN = [];
-        for(const on of oldNeighbors) {
-            if(oldToNew.has(on)) newN.push(oldToNew.get(on)!);
-        }
-        neighbors.push(newN);
-    }
-    
-    return { positions: newPositions, geoCoords, neighbors };
+    const selection = collectSphericalGridCells(grid.hexCenters, sphereRadius, latRange, lngRange);
+    const neighbors = remapSphericalNeighbors(grid, selection.indices, selection.oldToNew);
+    return { positions: selection.positions, geoCoords: selection.geoCoords, neighbors };
 }

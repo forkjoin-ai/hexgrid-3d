@@ -72,6 +72,66 @@ interface FlowFieldWasmInstance {
   free(): void;
 }
 
+interface InitializedHexGridWasmModule extends HexGridWasmModule {
+  default(): Promise<unknown>;
+}
+
+const MAX_GRID_CELLS = 100_000;
+const MAX_KMEANS_ITERATIONS = 100;
+const MAX_KMEANS_WORK = 10_000_000;
+const ODD_ROW_NEIGHBOR_DIRECTIONS: ReadonlyArray<readonly [number, number]> = [
+  [1, 0], [0, -1], [-1, -1], [-1, 0], [-1, 1], [0, 1],
+];
+const EVEN_ROW_NEIGHBOR_DIRECTIONS: ReadonlyArray<readonly [number, number]> = [
+  [1, 0], [1, -1], [0, -1], [-1, 0], [0, 1], [1, 1],
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isWasmConstructor<T>(value: unknown): value is new (width: number, height: number) => T {
+  return typeof value === 'function';
+}
+
+function isInitializedWasmModule(value: unknown): value is InitializedHexGridWasmModule {
+  return (
+    isRecord(value) &&
+    typeof value.default === 'function' &&
+    isWasmConstructor<HexGridWasmInstance>(value.HexGridWasm) &&
+    isWasmConstructor<FlowFieldWasmInstance>(value.FlowFieldWasm)
+  );
+}
+
+function validateGridDimensions(width: number, height: number): number {
+  if (!Number.isSafeInteger(width) || width < 1 || !Number.isSafeInteger(height) || height < 1) {
+    throw new RangeError('grid width and height must be positive safe integers');
+  }
+  const size = width * height;
+  if (!Number.isSafeInteger(size) || size > MAX_GRID_CELLS) {
+    throw new RangeError(`grid must contain at most ${MAX_GRID_CELLS} cells`);
+  }
+  return size;
+}
+
+function createNeighbors(x: number, y: number, width: number, height: number): Int32Array {
+  const neighbors = new Int32Array(6).fill(-1);
+  const directions = y % 2 === 1
+    ? ODD_ROW_NEIGHBOR_DIRECTIONS
+    : EVEN_ROW_NEIGHBOR_DIRECTIONS;
+
+  for (let directionIndex = 0; directionIndex < directions.length; directionIndex += 1) {
+    const direction = directions[directionIndex];
+    if (!direction) continue;
+    const neighborX = x + direction[0];
+    const neighborY = y + direction[1];
+    if (neighborX >= 0 && neighborX < width && neighborY >= 0 && neighborY < height) {
+      neighbors[directionIndex] = neighborY * width + neighborX;
+    }
+  }
+  return neighbors;
+}
+
 /**
  * Wrapper class that provides TypeScript interface to WASM
  * with automatic fallback
@@ -111,9 +171,13 @@ export class HexGridWasmWrapper {
       try {
         // Try to dynamically import the WASM module
         // @ts-expect-error - WASM module may not exist at compile time, has fallback
-        const wasmModule = await import('../rust/pkg/hexgrid_wasm');
+        const importedModule: unknown = await import('../rust/pkg/hexgrid_wasm');
+        if (!isInitializedWasmModule(importedModule)) {
+          throw new TypeError('WASM module exports do not match the expected interface');
+        }
+        const wasmModule = importedModule;
         await wasmModule.default();
-        this.module = wasmModule as unknown as HexGridWasmModule;
+        this.module = wasmModule;
         logger.log('[HexGrid] WASM module loaded successfully');
         return this.module;
       } catch (error: unknown) {
@@ -137,6 +201,7 @@ export class HexGridWasmWrapper {
     width: number,
     height: number
   ): Promise<HexGridWasmWrapper> {
+    const size = validateGridDimensions(width, height);
     const wrapper = new HexGridWasmWrapper(width, height);
 
     const hasWasm = await this.loadModule();
@@ -145,7 +210,6 @@ export class HexGridWasmWrapper {
       wrapper.wasmInstance = new this.module.HexGridWasm(width, height);
     } else {
       // Initialize fallback data
-      const size = width * height;
       wrapper.fallbackData = {
         width,
         height,
@@ -157,38 +221,7 @@ export class HexGridWasmWrapper {
       // Precompute neighbors
       for (let y = 0; y < height; y++) {
         for (let x = 0; x < width; x++) {
-          const neighbors = new Int32Array(6).fill(-1);
-          const _offset = y % 2 === 1 ? 1 : 0;
-
-          // Odd-r offset coordinates
-          const dirs =
-            y % 2 === 1
-              ? [
-                  [1, 0],
-                  [0, -1],
-                  [-1, -1],
-                  [-1, 0],
-                  [-1, 1],
-                  [0, 1],
-                ]
-              : [
-                  [1, 0],
-                  [1, -1],
-                  [0, -1],
-                  [-1, 0],
-                  [0, 1],
-                  [1, 1],
-                ];
-
-          for (let i = 0; i < 6; i++) {
-            const nx = x + dirs[i][0];
-            const ny = y + dirs[i][1];
-            if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-              neighbors[i] = ny * width + nx;
-            }
-          }
-
-          wrapper.fallbackData.neighborCache.push(neighbors);
+          wrapper.fallbackData.neighborCache.push(createNeighbors(x, y, width, height));
         }
       }
     }
@@ -264,6 +297,7 @@ export class HexGridWasmWrapper {
     const changed: number[] = [];
     const data = this.fallbackData!;
     const size = data.width * data.height;
+    const changedFlags = new Uint8Array(size);
 
     // Simple infection spread (basic fallback)
     const newOwners = new Uint8Array(data.owners);
@@ -280,7 +314,10 @@ export class HexGridWasmWrapper {
           Math.random() < infectionRate
         ) {
           newOwners[ni] = data.owners[i];
-          changed.push(ni);
+          if (changedFlags[ni] === 0 && changed.length < size) {
+            changedFlags[ni] = 1;
+            changed.push(ni);
+          }
         }
       }
     }
@@ -302,22 +339,32 @@ export class HexGridWasmWrapper {
     const size = data.width * data.height;
     const regionIds = new Array(size).fill(0);
     const visited = new Array(size).fill(false);
+    const queue = new Int32Array(size);
     let currentRegion = 1;
 
     for (let start = 0; start < size; start++) {
       if (visited[start] || data.owners[start] !== owner) continue;
 
-      const queue = [start];
+      let queueHead = 0;
+      let queueTail = 0;
+      queue[queueTail] = start;
+      queueTail += 1;
       visited[start] = true;
 
-      while (queue.length > 0) {
-        const idx = queue.shift()!;
+      while (queueHead < queueTail) {
+        const idx = queue[queueHead];
+        queueHead += 1;
+        if (idx === undefined) continue;
         regionIds[idx] = currentRegion;
 
         for (const ni of data.neighborCache[idx]) {
           if (ni < 0 || visited[ni] || data.owners[ni] !== owner) continue;
           visited[ni] = true;
-          queue.push(ni);
+          if (queueTail >= queue.length) {
+            throw new RangeError('connected-region queue exceeded the validated grid size');
+          }
+          queue[queueTail] = ni;
+          queueTail += 1;
         }
       }
 
@@ -341,10 +388,13 @@ export class HexGridWasmWrapper {
     for (let i = 0; i < data.owners.length; i++) {
       if (data.owners[i] !== owner) continue;
 
-      const isBorder = data.neighborCache[i].some((ni) => {
-        if (ni < 0) return true;
-        return data.owners[ni] !== owner;
-      });
+      let isBorder = false;
+      for (const neighbor of data.neighborCache[i] ?? []) {
+        if (neighbor < 0 || data.owners[neighbor] !== owner) {
+          isBorder = true;
+          break;
+        }
+      }
 
       if (isBorder) borders.push(i);
     }
@@ -506,6 +556,12 @@ export class HexGridWasmWrapper {
 
     // Fallback implementation
     const data = this.fallbackData!;
+    if (!Number.isSafeInteger(k) || k < 0) {
+      throw new RangeError('cluster count must be a non-negative safe integer');
+    }
+    if (!Number.isSafeInteger(iterations) || iterations < 0 || iterations > MAX_KMEANS_ITERATIONS) {
+      throw new RangeError(`iterations must be from 0 to ${MAX_KMEANS_ITERATIONS}`);
+    }
     const positions: Array<{ x: number; y: number; idx: number }> = [];
 
     for (let i = 0; i < data.owners.length; i++) {
@@ -521,12 +577,17 @@ export class HexGridWasmWrapper {
     if (positions.length === 0 || k === 0) {
       return new Array(data.owners.length).fill(0);
     }
+    const clusterCount = Math.min(k, positions.length);
+    if (positions.length * clusterCount * iterations > MAX_KMEANS_WORK) {
+      throw new RangeError(`k-means work exceeds ${MAX_KMEANS_WORK} point-cluster iterations`);
+    }
 
     // Initialize centroids randomly
     const centroids: Array<{ x: number; y: number }> = [];
     const shuffled = [...positions].sort(() => Math.random() - 0.5);
-    for (let i = 0; i < Math.min(k, shuffled.length); i++) {
-      centroids.push({ x: shuffled[i].x, y: shuffled[i].y });
+    for (let i = 0; i < clusterCount; i++) {
+      const point = shuffled[i];
+      if (point) centroids.push({ x: point.x, y: point.y });
     }
 
     const assignments = new Array(positions.length).fill(0);
@@ -557,15 +618,20 @@ export class HexGridWasmWrapper {
 
       for (let i = 0; i < positions.length; i++) {
         const cluster = assignments[i];
-        sums[cluster].x += positions[i].x;
-        sums[cluster].y += positions[i].y;
-        sums[cluster].count++;
+        const sum = sums[cluster];
+        const point = positions[i];
+        if (!sum || !point) continue;
+        sum.x += point.x;
+        sum.y += point.y;
+        sum.count++;
       }
 
       for (let j = 0; j < centroids.length; j++) {
-        if (sums[j].count > 0) {
-          centroids[j].x = sums[j].x / sums[j].count;
-          centroids[j].y = sums[j].y / sums[j].count;
+        const sum = sums[j];
+        const centroid = centroids[j];
+        if (sum && centroid && sum.count > 0) {
+          centroid.x = sum.x / sum.count;
+          centroid.y = sum.y / sum.count;
         }
       }
     }
@@ -631,6 +697,7 @@ export class FlowFieldWasmWrapper {
     width: number,
     height: number
   ): Promise<FlowFieldWasmWrapper> {
+    const size = validateGridDimensions(width, height);
     const wrapper = new FlowFieldWasmWrapper(width, height);
 
     const hasWasm = await HexGridWasmWrapper.loadModule();
@@ -638,15 +705,17 @@ export class FlowFieldWasmWrapper {
     if (hasWasm) {
       try {
         // @ts-expect-error - WASM module may not exist at compile time, has fallback
-        const module = await import('../rust/pkg/hexgrid_wasm');
-        wrapper.wasmInstance = new module.FlowFieldWasm(width, height);
-      } catch {
-        // Fall through to fallback
+        const importedModule: unknown = await import('../rust/pkg/hexgrid_wasm');
+        if (!isInitializedWasmModule(importedModule)) {
+          throw new TypeError('WASM module exports do not match the expected interface');
+        }
+        wrapper.wasmInstance = new importedModule.FlowFieldWasm(width, height);
+      } catch (error: unknown) {
+        logger.warn('[HexGrid] Flow field WASM unavailable, using fallback:', error);
       }
     }
 
     if (!wrapper.wasmInstance) {
-      const size = width * height;
       wrapper.fallbackData = {
         width,
         height,
