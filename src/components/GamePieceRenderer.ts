@@ -18,7 +18,9 @@ import type {
 // Geometry cache — shared across all pieces to avoid duplicate geometry alloc
 // ---------------------------------------------------------------------------
 const geometryCache = new Map<string, THREE.BufferGeometry>();
-const cachedGeometryInstances = new WeakSet<THREE.BufferGeometry>();
+// Mesh.geometry is the base `Geometry` under aeon-3d's three shim, so key this
+// identity set on the disposal contract every geometry satisfies.
+const cachedGeometryInstances = new WeakSet<{ dispose(): void }>();
 
 const geometryFactories: Record<PieceShape, () => THREE.BufferGeometry> = {
   sphere: () => new THREE.SphereGeometry(0.5, 24, 16),
@@ -773,7 +775,8 @@ function disposeMeshResources(mesh: THREE.Mesh): void {
 }
 
 function disposeSpriteResources(sprite: THREE.Sprite): void {
-  sprite.material.map?.dispose();
+  // aeon-3d's three shim types SpriteMaterial.map as `unknown`; it holds a Texture.
+  (sprite.material.map as THREE.Texture | null)?.dispose();
   sprite.material.dispose();
 }
 
