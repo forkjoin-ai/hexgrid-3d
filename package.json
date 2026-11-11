@@ -10,7 +10,7 @@
     "url": "git+ssh://git@github.com/buley/hexgrid-3d.git"
   },
   "author": "buley",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MPL-2.0",
   "publishConfig": {
     "access": "public"
   },
