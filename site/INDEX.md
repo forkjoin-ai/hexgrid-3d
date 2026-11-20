@@ -120,7 +120,7 @@ See [DEPLOYMENT.md](./DEPLOYMENT.md) for detailed instructions.
 
 ## 📄 License
 
-Personal Use Only - See LICENSE file in parent directory.
+Mozilla Public License 2.0 - see LICENSE file in parent directory.
 
 ---
 

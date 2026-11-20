@@ -82,4 +82,4 @@ site/
 
 ## License
 
-Personal Use Only - See LICENSE file in parent directory for full terms.
+Mozilla Public License 2.0 - see LICENSE file in parent directory for full terms.

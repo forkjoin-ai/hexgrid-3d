@@ -359,8 +359,8 @@ npm run test:e2e
 
 ## License
 
-Personal Use Only - See LICENSE file for full terms.
+Mozilla Public License 2.0 - see the LICENSE file for full terms.
 
-This software is provided for personal, non-commercial use only. Commercial use,
-redistribution, and sublicensing are prohibited. All intellectual property
-rights are reserved by the copyright holder.
+This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+If a copy of the MPL was not distributed with this file, you can obtain one at
+https://mozilla.org/MPL/2.0/.

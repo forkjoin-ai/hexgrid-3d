@@ -9,7 +9,7 @@ Successfully extracted and prepared the HexGrid 3D visualization component as a 
 - **Name**: hexgrid-3d
 - **Version**: 1.0.0
 - **Repository**: git@github.com:buley/hexgrid-3d.git
-- **License**: Personal Use Only (see LICENSE file)
+- **License**: MPL-2.0 (see LICENSE file)
 
 ## What Was Done
 
@@ -31,7 +31,7 @@ Successfully extracted and prepared the HexGrid 3D visualization component as a 
 - CHANGELOG.md for version tracking
 - PACKAGE_INFO.md for internal reference
 - tests/README.md for testing documentation
-- LICENSE (Personal Use Only)
+- LICENSE (MPL-2.0)
 
 ### 4. Configuration Files
 - jest.config.js for unit/integration tests

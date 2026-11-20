@@ -107,7 +107,7 @@ a = "Peer dependencies are React, react-dom, Next.js, three, and @react-three/fi
 
 [site.footer]
 quote = "An immersive spherical layout for the content you want to fly through."
-license = "Personal Use Only"
+license = "MPL-2.0"
 copyright = "© 2026 buley · hexgrid-3d contributors"
 
 [[site.footer.column]]

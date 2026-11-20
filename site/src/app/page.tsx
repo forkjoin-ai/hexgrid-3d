@@ -208,7 +208,7 @@ function MyComponent() {
       {/* Footer */}
       <footer className="footer">
         <div className="container">
-          <p>&copy; 2024 HexGrid 3D. Personal Use Only License.</p>
+          <p>&copy; 2024 HexGrid 3D. Mozilla Public License 2.0.</p>
           <p style={{ marginTop: '0.5rem', fontSize: '0.9rem' }}>
             <a
               href="https://github.com/buley/hexgrid-3d"
