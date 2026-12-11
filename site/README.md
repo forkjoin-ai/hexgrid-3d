@@ -2,6 +2,12 @@
 
 This is a Next.js mini site to promote and document the HexGrid 3D project.
 
+## Install
+
+```bash
+pnpm add ./open-source/hexgrid-3d/site
+```
+
 ## Features
 
 - **Landing Page** - Showcase the component with features and quick start
@@ -80,6 +86,14 @@ site/
 - Edit `src/app/globals.css` for styling changes
 - Update metadata in `src/app/layout.tsx` for SEO
 
+## Limitations
+
+- **An internal part of `hexgrid-3d`.** It ships no surface of its own; the project's page owns the contract.
+- **Nothing here is reachable from outside** — no host, command, or published import is served from this directory.
+- **It moves with its parent**, and the parent's limits apply.
+
 ## License
 
 Mozilla Public License 2.0 - see LICENSE file in parent directory for full terms.
+
+Last verified: 2026-12-09 · page reviewed; no live host claimed by this page.

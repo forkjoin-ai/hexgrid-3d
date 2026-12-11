@@ -2,17 +2,29 @@
 
 Parent: [Src](../README.md)
 
-Source module for the Stores feature area.
+Source module for the Stores feature area, and nothing outside this directory.
+
+<!-- readme:internal: an internal directory of hexgrid-3d; it has no installable or deployable entry of its own -->
+
+## Limitations
+
+- **An internal part of `hexgrid-3d`.** It ships no surface of its own; the project's page owns the contract.
+- **Nothing here is reachable from outside** — no host, command, or published import is served from this directory.
+- **It moves with its parent**, and the parent's limits apply.
+
+## Usage
+
+## Verification
+
+Run the closest package or app-level check through the repository-owned `a0` or `monster` target after changing behavior in this directory.
 
 ## Key Files
 
 - `index.ts`: Public entrypoint or module barrel.
 - `uiStore.ts`: Source file in this module.
 
-## Usage
+## License
 
-Use this README as the local map for this directory. Keep implementation details near the owning source files, and update this document when the directory contract changes.
+MPL-2.0 — see [`LICENSE`](../../../LICENSE).
 
-## Verification
-
-Run the closest package or app-level check through the repository-owned `a0` or `monster` target after changing behavior in this directory.
+Last verified: 2026-12-09 · page reviewed; no live host claimed by this page.

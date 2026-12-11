@@ -357,6 +357,13 @@ npm run test:coverage
 npm run test:e2e
 ```
 
+## Limitations
+
+- **A component, not a scene.** It renders a hexagonal grid; camera, content, and interaction belong to
+  the host application.
+- **A spherical layout is a projection.** Where a cell appears is a visual mapping, not a claim about the
+  data's geometry.
+
 ## License
 
 Mozilla Public License 2.0 - see the LICENSE file for full terms.
@@ -364,3 +371,5 @@ Mozilla Public License 2.0 - see the LICENSE file for full terms.
 This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 If a copy of the MPL was not distributed with this file, you can obtain one at
 https://mozilla.org/MPL/2.0/.
+
+Last verified: 2026-12-09 · `https://mozilla.org/MPL/2.0/` answered `200`.

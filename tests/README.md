@@ -1,5 +1,9 @@
 # HexGrid 3D Test Documentation
 
+**`tests` inside `hexgrid-3d`: the files below, and nothing beyond this directory.**
+
+<!-- readme:internal: an internal directory of hexgrid-3d; it has no installable or deployable entry of its own -->
+
 ## Test Structure
 
 The test suite is organized into three main categories:
@@ -178,3 +182,15 @@ await waitFor(() => {
 ### Coverage Not Meeting Threshold
 - Add tests for uncovered branches
 - Check coverage report in `coverage/lcov-report/index.html`
+
+## Limitations
+
+- **An internal part of `hexgrid-3d`.** It ships no surface of its own; the project's page owns the contract.
+- **Nothing here is reachable from outside** — no host, command, or published import is served from this directory.
+- **It moves with its parent**, and the parent's limits apply.
+
+## License
+
+MPL-2.0 — see [`LICENSE`](../../LICENSE).
+
+Last verified: 2026-12-09 · page reviewed; no live host claimed by this page.
