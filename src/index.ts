@@ -28,3 +28,6 @@ export * from './Snapshot';
 // Territory globe exports
 export * from './territory';
 export type { NarrationMessage } from './lib/narration';
+
+// The Chamber: images, text and video living on attention, on a Goldberg sphere
+export * from './life';

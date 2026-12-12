@@ -136,13 +136,14 @@ describe('uiStore', () => {
     uiStore.set({ showNarration: true });
 
     // Check localStorage was updated
-    const saved = window.localStorage.getItem('hexgrid.showNarration');
-    expect(saved).toBe('true');
+    const saved = (): { value: string; expiresAt: number } =>
+      JSON.parse(window.localStorage.getItem('hexgrid.showNarration') ?? 'null');
+    expect(saved().value).toBe('true');
+    expect(saved().expiresAt).toBeGreaterThan(Date.now());
 
     // Toggle off
     uiStore.set({ showNarration: false });
-    const savedFalse = window.localStorage.getItem('hexgrid.showNarration');
-    expect(savedFalse).toBe('false');
+    expect(saved().value).toBe('false');
   });
 
   it('does not notify when setting same values', () => {

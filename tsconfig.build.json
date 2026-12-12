@@ -16,6 +16,9 @@
       "@a0n/aeon-3d/three": [
         "src/aeon-3d-three-types.d.ts"
       ],
+      "@a0n/aeon-3d/geohex-wasm": [
+        "src/aeon-3d-geohex-types.d.ts"
+      ],
       "@a0n/aeon-3d/fiber": [
         "../../node_modules/@react-three/fiber"
       ],
