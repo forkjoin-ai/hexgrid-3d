@@ -6,7 +6,8 @@
  * canvas is wrapped round its frame: the edges are made of the picture too.
  */
 
-import { LAYER_SIZE } from './media';
+import { FILM_COLOURS, FILM_INDEX, FILM_MAX_NM, FILM_STEPS } from './film';
+import { LAYER_SIZE, type ChamberFinish } from './media';
 import { HORIZON, PLACE_GLSL, type Pose } from './pose';
 import type { Wall } from './wall';
 
@@ -24,6 +25,8 @@ export interface TerritoryFrame {
   readonly heat: number;
   readonly accent: readonly [number, number, number];
   readonly moving: boolean;
+  /** A picture keeps its own colours; a card takes on the finish. */
+  readonly picture: boolean;
 }
 
 export interface BoardView extends Pose {
@@ -32,6 +35,9 @@ export interface BoardView extends Pose {
   readonly focus: number;
   /** Whose neighbours are in force: 0 the sphere's, 1 the wall's, 2 the ring's. */
   readonly ground: 0 | 1 | 2;
+  readonly finish: ChamberFinish;
+  /** Seconds, for the slow flow of the film. */
+  readonly time: number;
 }
 
 export interface BoardSheet {
@@ -43,6 +49,10 @@ export interface BoardSheet {
 }
 
 const STATE_WIDTH = 64;
+const BLUE_GLASS: readonly [number, number, number] = [0.03, 0.043, 0.072];
+const BLUE_CATCH: readonly [number, number, number] = [0.045, 0.075, 0.125];
+const CLEAR_GLASS: readonly [number, number, number] = [0.037, 0.037, 0.041];
+const CLEAR_CATCH: readonly [number, number, number] = [0.075, 0.075, 0.08];
 
 const SHARED = `#version 300 es
 precision highp float;
@@ -53,7 +63,6 @@ uniform vec4 u_frame[${MAX_ITEMS}];
 uniform vec4 u_wall[${MAX_ITEMS}];
 uniform vec4 u_look[${MAX_ITEMS}];
 uniform vec2 u_period;
-const vec3 GLASS = vec3(0.030, 0.043, 0.072);
 
 vec2 fit(vec2 d, float radius, float aspect) {
   vec2 uv = d / (2.0 * radius) * vec2(aspect > 1.0 ? 1.0 / aspect : 1.0, aspect > 1.0 ? 1.0 : aspect);
@@ -126,6 +135,12 @@ uniform vec3 u_accent[${MAX_ITEMS}];
 uniform vec3 u_eye;
 uniform int u_focus;
 uniform float u_skin;
+uniform sampler2D u_film;
+uniform float u_sheen;
+uniform float u_time;
+uniform vec3 u_glass;
+// The colour of light caught on an edge.
+uniform vec3 u_catch;
 const float HORIZON = ${HORIZON.toFixed(3)};
 in vec3 v_unit;
 in vec2 v_wall;
@@ -144,10 +159,20 @@ vec3 look(int k, vec2 uv) {
   vec2 dy = moving ? vec2(0.0) : dFdy(uv);
   return textureGrad(u_layers, vec3(uv, float(k)), dx, dy).rgb;
 }
+// THIN FILM. Light off the front and the back of a film is out of step by its thickness along the
+// path it took, so colour goes with thickness and with the angle it is seen at. The film has
+// drained: thin at the top, thick at the bottom, and a little thicker towards a cell's rim.
+vec3 film(float facing) {
+  float inside = sqrt(1.0 - (1.0 - facing * facing) / (${FILM_INDEX} * ${FILM_INDEX}));
+  vec3 p = v_world;
+  float flow = sin(2.6 * p.x + 1.9 * p.z + 1.6 * sin(1.7 * p.y + 0.11 * u_time) - 0.07 * u_time);
+  float nm = 330.0 - 210.0 * tanh(0.9 * p.y) + 75.0 * flow + 55.0 * v_edge.x * v_edge.x;
+  return texture(u_film, vec2(nm * inside / ${FILM_MAX_NM}.0, 0.5)).rgb;
+}
 vec3 paint(int owner) {
   int k = max(owner, 0);
   vec3 picture = mix(look(k, onSphere(k, v_unit)), look(k, onWall(k, v_wall)), u_skin);
-  return owner < 0 ? GLASS : picture;
+  return owner < 0 ? u_glass : picture;
 }
 
 void main() {
@@ -163,7 +188,7 @@ void main() {
   float rim = smoothstep(0.86, 0.97, v_edge.x) * (1.0 - side);
 
   if (now < 0) {
-    base += vec3(0.035, 0.055, 0.085) * rim;
+    base += u_catch * 0.7 * rim;
   } else if (v_owner.z == now) {
     base *= 1.0 - 0.16 * smoothstep(0.93, 1.0, v_edge.x);
   } else {
@@ -177,7 +202,14 @@ void main() {
   if (now >= 0 && now != u_focus) base *= 0.80 + 0.20 * u_look[now].y;
   base *= mix(1.0, mix(0.84, 0.46, v_edge.y), side);
   base *= 0.42 + 0.58 * smoothstep(0.0, 0.5, facing);
-  base += vec3(0.045, 0.075, 0.125) * pow(1.0 - facing, 4.0) * (1.0 - v_edge.y);
+  base += u_catch * pow(1.0 - facing, 4.0) * (1.0 - v_edge.y);
+  if (u_sheen > 0.0) {
+    // Strongest at a glance and on edges; over a picture, hardly there when seen straight on.
+    float bare = now < 0 ? 1.0 : 1.0 - u_look[now].w;
+    float edge = now >= 0 && v_owner.z != now ? rim : 0.35 * rim * bare;
+    float sheen = mix(0.015, 0.085, bare) + 0.55 * pow(1.0 - facing, 2.5) * mix(0.6, 1.0, bare) + 0.42 * edge + 0.12 * side;
+    base = 1.0 - (1.0 - clamp(base, 0.0, 1.0)) * (1.0 - u_sheen * sheen * film(facing));
+  }
   // What is very far away fades out instead of ending.
   color = vec4(base, 1.0) * smoothstep(HORIZON, 0.16, v_open);
 }`;
@@ -211,6 +243,7 @@ export class BoardRenderer {
   private readonly buffers: WebGLBuffer[] = [];
   private readonly layers: WebGLTexture;
   private readonly stateTexture: WebGLTexture;
+  private readonly filmTexture: WebGLTexture;
   private readonly vertexCount: number;
   private readonly stateHeight: number;
   private readonly stateData: Float32Array;
@@ -297,6 +330,15 @@ export class BoardRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
 
+    this.filmTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.filmTexture);
+    const colours = Uint8Array.from(atob(FILM_COLOURS), (byte) => byte.charCodeAt(0));
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, FILM_STEPS, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, colours);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    for (const axis of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, axis, gl.CLAMP_TO_EDGE);
+    for (const size of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, size, gl.LINEAR);
+
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE);
     gl.clearColor(0, 0, 0, 0);
@@ -338,7 +380,7 @@ export class BoardRenderer {
     frames.forEach((entry, item) => {
       frame.set([...entry.center, entry.radius], item * 4);
       wall.set(entry.wall, item * 4);
-      look.set([entry.aspect, entry.heat, entry.moving ? 1 : 0, 0], item * 4);
+      look.set([entry.aspect, entry.heat, entry.moving ? 1 : 0, entry.picture ? 1 : 0], item * 4);
       accents.set(entry.accent, item * 3);
     });
 
@@ -353,7 +395,16 @@ export class BoardRenderer {
       gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
       this.staleMips = false;
     }
+    const glass = view.finish === 'blue' ? BLUE_GLASS : CLEAR_GLASS;
+    const caught = view.finish === 'blue' ? BLUE_CATCH : CLEAR_CATCH;
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.filmTexture);
     gl.useProgram(this.program);
+    gl.uniform1i(this.uniform('u_film'), 2);
+    gl.uniform1f(this.uniform('u_sheen'), view.finish === 'film' ? 1 : 0);
+    gl.uniform1f(this.uniform('u_time'), view.time);
+    gl.uniform3f(this.uniform('u_glass'), ...glass);
+    gl.uniform3f(this.uniform('u_catch'), ...caught);
     gl.uniform1i(this.uniform('u_state'), 0);
     gl.uniform1i(this.uniform('u_layers'), 1);
     gl.uniformMatrix4fv(this.uniform('u_matrix'), false, view.matrix);
@@ -385,6 +436,7 @@ export class BoardRenderer {
     gl.deleteVertexArray(this.vertexArray);
     gl.deleteTexture(this.layers);
     gl.deleteTexture(this.stateTexture);
+    gl.deleteTexture(this.filmTexture);
     gl.deleteProgram(this.program);
   }
 }

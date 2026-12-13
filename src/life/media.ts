@@ -110,20 +110,26 @@ export function wrapText(
   return lines;
 }
 
+/**
+ * What the board is made of where nothing has been put on it: `film`, colourless under a soap
+ * film's interference colours; `blue`, tinted glass; `plain`, colourless.
+ */
+export type ChamberFinish = 'film' | 'blue' | 'plain';
+
 /** Typeset an item as a card. Text stays inside the circle a round territory can show. */
-export function drawCard(context: CanvasRenderingContext2D, item: HexItem): void {
+export function drawCard(context: CanvasRenderingContext2D, item: HexItem, finish: ChamberFinish = 'film'): void {
   const size = LAYER_SIZE;
   const group = item.group ?? 0;
   const ground = context.createLinearGradient(0, 0, size, size);
-  ground.addColorStop(0, '#1b2740');
-  ground.addColorStop(1, '#0f1728');
+  ground.addColorStop(0, finish === 'blue' ? '#1b2740' : '#1c1c1f');
+  ground.addColorStop(1, finish === 'blue' ? '#0f1728' : '#101012');
   context.fillStyle = ground;
   context.fillRect(0, 0, size, size);
   // The group's colour as a light falling on the card, not as its ground.
   const glow = context.createRadialGradient(size / 2, 0, 0, size / 2, 0, size * 0.9);
   glow.addColorStop(0, accentCss(group));
   glow.addColorStop(1, 'transparent');
-  context.globalAlpha = 0.28;
+  context.globalAlpha = finish === 'blue' ? 0.28 : 0;
   context.fillStyle = glow;
   context.fillRect(0, 0, size, size);
   context.globalAlpha = 1;
@@ -396,14 +402,14 @@ async function playElement(blob: Blob): Promise<LoadedMedia> {
 }
 
 /** Load an item's media. The format is read from the bytes, not from the URL. */
-export async function loadMedia(item: HexItem, triton?: TritonDecoders): Promise<LoadedMedia> {
+export async function loadMedia(item: HexItem, triton?: TritonDecoders, finish: () => ChamberFinish = () => 'film'): Promise<LoadedMedia> {
   if (item.media.kind === 'text') {
     return {
       arm: 'text',
       aspect: 1,
       moving: false,
       draw: (context) => {
-        drawCard(context, item);
+        drawCard(context, item, finish());
         return true;
       },
       play: () => undefined,

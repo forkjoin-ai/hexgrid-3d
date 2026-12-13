@@ -36,6 +36,7 @@ import {
   accent,
   drawCard,
   loadMedia,
+  type ChamberFinish,
   type HexItem,
   type LoadedMedia,
   type MediaArm,
@@ -86,6 +87,7 @@ export interface ChamberOptions {
   readonly onPull?: (way: ChamberTravel | null, amount: number) => void;
   readonly onTravel?: (way: ChamberTravel) => void;
   readonly view?: ChamberView;
+  readonly finish?: ChamberFinish;
   /** The board's own gaze came to rest on an item, with nobody at the controls. */
   readonly onGaze?: (item: number) => void;
 }
@@ -131,6 +133,8 @@ export interface Chamber {
   focus(item: number): void;
   /** Change shape. The same cells move over, and the game goes on. */
   show(view: ChamberView): void;
+  /** What the board is made of. */
+  finish(finish: ChamberFinish): void;
   zoomBy(factor: number): void;
   /** Back to the whole board, straight on. */
   home(): void;
@@ -203,6 +207,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   });
   const budget = Math.round(cells.length * (options.fill ?? 0.72) * ATTENTION_LIFE_RULE.rent[5]!);
 
+  let finish: ChamberFinish = options.finish ?? 'film';
   let renderer = new BoardRenderer(canvas, sheet, capacity);
   // Every place is chosen once; an empty one is a nucleus nobody holds.
   const homes = placeNuclei(round, new Array<number>(capacity).fill(0));
@@ -235,12 +240,12 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     if (context === null) throw new Error('chamber: no 2d canvas');
     // Every item is readable at once: its card shows until its picture arrives, and stays
     // if the picture never does.
-    drawCard(context, item);
+    drawCard(context, item, finish);
     renderer.upload(index, picture, false);
     const slot: Slot = { item, picture, context, media: null, refusal: null, frames: 0 };
     slots[index]?.media?.close();
     slots[index] = slot;
-    void loadMedia(item, options.triton).then(
+    void loadMedia(item, options.triton, () => finish).then(
       (media) => {
         // The place may have been given away while this was loading.
         if (slots[index] === slot) slot.media = media;
@@ -853,6 +858,8 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         ...seen,
         width,
         height,
+        finish,
+        time: reduced ? 0 : (now / 1000) % 10_000,
         ground: view === 'sphere' ? 0 : view === 'wall' ? 1 : 2,
         focus: hovered !== -1 ? hovered : focused !== -1 ? focused : attention.gaze(),
       },
@@ -867,6 +874,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
           heat: Math.sqrt(counts[item]! / largest),
           accent: accent(slot?.item.group ?? 0),
           moving: media?.moving ?? false,
+          picture: media !== null && media.arm !== 'text',
         };
       }),
       life.owner,
@@ -976,6 +984,15 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       }
       if (reduced) for (let index = 0; index < 60; index += 1) generation();
       attention.wake();
+    },
+    finish: (next) => {
+      finish = next;
+      slots.forEach((slot, item) => {
+        // A card is drawn once; a picture has its own colours.
+        if (slot === null || (slot.frames > 0 && slot.media?.arm !== 'text')) return;
+        drawCard(slot.context, slot.item, finish);
+        renderer.upload(item, slot.picture, false);
+      });
     },
     zoomBy: (factor) => {
       setZoom(zoom * factor);
