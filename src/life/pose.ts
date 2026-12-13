@@ -1,0 +1,261 @@
+/**
+ * THE POSE — how curved the board is, and from where it is seen.
+ *
+ * Every point of the board has two addresses: longitude and latitude on the sphere, and a
+ * place on the flat wall. `flat` runs from 0 (sphere) to 1 (wall); in between the board is a
+ * sheet of the curvature left over, so it unrolls instead of passing through itself. `skin`
+ * says which address is followed on the way; changing over while the board is
+ * curved hides the places where cells have to trade. From the wall, `roll` (0 to 1) goes on to the
+ * ring: the sheet rolls into a tube, and the tube bends round until its ends meet.
+ *
+ * THROUGH R4. A ring cannot close in three dimensions without stretching its outside, but in four
+ * it can: (sin u, sin v, cos u, cos v), each pair on its own circle, is the sheet unstretched, and
+ * lies on the unit 3-sphere. Seen from that sphere's pole (stereographic projection, as in
+ * apps/kaiju-life) it is a ring in space whose hexagons keep their shape. `tip` turns it in the
+ * plane of z and the hidden axis: the far side opens, passes through infinity and closes again
+ * behind the viewer, who is then inside the tube. Half a turn would be the same shapes upside
+ * down, so a quarter is the whole way. The shaders and the pointer use the same arithmetic:
+ * `PLACE_GLSL` and `place` must agree.
+ */
+
+export type Vec3 = [number, number, number];
+/** Longitude, latitude, wall x, wall y. */
+export type SheetPoint = readonly [number, number, number, number];
+
+export interface Pose {
+  readonly flat: number;
+  /** Which address and picture projection are used: 0 the sphere's, 1 the wall's. */
+  readonly skin: number;
+  readonly pan: readonly [number, number];
+  /** Wall units per radian, across and up. */
+  readonly span: readonly [number, number];
+  /** 0 for the wall (or the sphere), 1 for the ring. */
+  readonly roll: number;
+  /** How far the ring is turned through the fourth dimension, 0 to a quarter turn. */
+  readonly tip: number;
+  /** Size of the projection from four dimensions. */
+  readonly grow: number;
+  /** Radius of the ring's tube, and of the circle its middle runs along. */
+  readonly ring: readonly [number, number];
+  /** The sphere's own rotation, or the ring's tilt, column-major 3x3. */
+  readonly turn: Float32Array;
+  /** Column-major 4x4 view-projection. */
+  readonly matrix: Float32Array;
+  readonly eye: Vec3;
+}
+
+export const FIELD_OF_VIEW = (34 * Math.PI) / 180;
+export const FOCAL = 1 / Math.tan(FIELD_OF_VIEW / 2);
+
+/** A ring is this much wider than its sheet is long, so that there is a hole to look through. */
+export const RING_SWELL = 1.2;
+/** Its near side looms, so it is held up by this much to look centred. */
+export const RING_RAISE = 0.13;
+/** Nothing is drawn this near the pole: it is at the horizon, and one cell there would fill the sky. */
+export const HORIZON = 0.02;
+
+function axes(yaw: number, pitch: number): { right: Vec3; up: Vec3; back: Vec3 } {
+  const back: Vec3 = [Math.cos(pitch) * Math.sin(yaw), Math.sin(pitch), Math.cos(pitch) * Math.cos(yaw)];
+  const right: Vec3 = [Math.cos(yaw), 0, -Math.sin(yaw)];
+  const up: Vec3 = [
+    back[1] * right[2] - back[2] * right[1],
+    back[2] * right[0] - back[0] * right[2],
+    back[0] * right[1] - back[1] * right[0],
+  ];
+  return { right, up, back };
+}
+
+/** Turns the sphere so that the point at (yaw, pitch) faces +Z. */
+export function turnTo(yaw: number, pitch: number): Float32Array {
+  const { right, up, back } = axes(yaw, pitch);
+  // prettier-ignore
+  return new Float32Array([right[0], up[0], back[0], right[1], up[1], back[1], right[2], up[2], back[2]]);
+}
+
+/** A camera orbiting the origin at `distance`, north up. */
+export function lookFrom(yaw: number, pitch: number, distance: number, aspect: number): { matrix: Float32Array; eye: Vec3 } {
+  const { right, up, back } = axes(yaw, pitch);
+  const near = 0.05;
+  const far = distance + 60;
+  const a = (far + near) / (near - far);
+  const b = (2 * far * near) / (near - far);
+  const sx = FOCAL / aspect;
+  // prettier-ignore
+  const matrix = new Float32Array([
+    sx * right[0], FOCAL * up[0], a * back[0], -back[0],
+    sx * right[1], FOCAL * up[1], a * back[1], -back[1],
+    sx * right[2], FOCAL * up[2], a * back[2], -back[2],
+    0, 0, -a * distance + b, distance,
+  ]);
+  return { matrix, eye: [back[0] * distance, back[1] * distance, back[2] * distance] };
+}
+
+export const PLACE_GLSL = `
+uniform float u_flat;
+uniform vec2 u_pan;
+uniform mat3 u_turn;
+uniform vec2 u_span;
+uniform float u_skin;
+uniform float u_roll;
+uniform vec2 u_ring;
+uniform float u_tip;
+uniform float u_grow;
+// size: how much larger than its sheet the board is here. open: 0 at the pole, where it is infinite.
+void place(vec4 p, out vec3 at, out vec3 normal, out float size, out float open) {
+  size = 1.0;
+  open = 1.0;
+  vec2 wall = p.zw - u_pan;
+  float k = 1.0 - u_flat;
+  if (k < 0.002) {
+    float tube = smoothstep(0.0, 0.6, u_roll);
+    float bend = smoothstep(0.35, 1.0, u_roll);
+    at = vec3(wall, 0.0);
+    normal = vec3(0.0, 0.0, 1.0);
+    if (tube < 0.002) return;
+    float a = wall.y * tube / u_ring.x;
+    float half_a = sin(a * 0.5);
+    normal = vec3(0.0, sin(a), cos(a));
+    at = vec3(wall.x, u_ring.x / tube * sin(a), u_ring.x * (tube - 2.0 * half_a * half_a / tube));
+    if (bend >= 0.002) {
+      float b = wall.x * bend / u_ring.y;
+      float half_b = sin(b * 0.5);
+      float far = u_ring.y * mix(1.0, ${RING_SWELL.toFixed(3)}, bend);
+      at = vec3((far / bend + at.z) * sin(b), at.y, at.z * cos(b) - far / bend * 2.0 * half_b * half_b + far * bend);
+      normal = vec3(normal.z * sin(b), normal.y, normal.z * cos(b));
+    }
+    float four = smoothstep(0.7, 1.0, u_roll);
+    if (four > 0.0) {
+      float whole = length(u_ring);
+      vec2 q = u_ring / whole;
+      float u = wall.x / u_ring.y;
+      float v = wall.y / u_ring.x;
+      vec4 P = vec4(q.y * sin(u), q.x * sin(v), q.y * cos(u), q.x * cos(v));
+      vec4 N = vec4(-q.x * sin(u), q.y * sin(v), -q.x * cos(u), q.y * cos(v));
+      mat2 tip = mat2(cos(u_tip), -sin(u_tip), sin(u_tip), cos(u_tip));
+      P.zw = tip * P.zw;
+      N.zw = tip * N.zw;
+      float gap = max(1.0 - P.w, 1e-4);
+      at = mix(at, P.xyz / gap * u_grow, four);
+      normal = normalize(mix(normal, normalize(N.xyz * gap + P.xyz * N.w), four));
+      size = mix(1.0, u_grow / (whole * gap), four);
+      open = mix(1.0, gap, four);
+    }
+    at = u_turn * at + vec3(0.0, ${RING_RAISE.toFixed(3)} * bend * cos(u_tip) * cos(u_tip), 0.0);
+    normal = u_turn * normal;
+    return;
+  }
+  vec2 a = mix(p.xy * mix(vec2(1.0), u_span, u_flat), wall * mix(1.0 / u_span, vec2(1.0), u_flat), u_skin) * k;
+  normal = u_turn * vec3(cos(a.y) * sin(a.x), sin(a.y), cos(a.y) * cos(a.x));
+  at = (normal - vec3(0.0, 0.0, 1.0)) / k + vec3(0.0, 0.0, k);
+}`;
+
+const smoothstep = (low: number, high: number, value: number): number => {
+  const t = Math.max(0, Math.min(1, (value - low) / (high - low)));
+  return t * t * (3 - 2 * t);
+};
+const turned = (t: Float32Array, n: Vec3): Vec3 => [
+  t[0]! * n[0] + t[3]! * n[1] + t[6]! * n[2],
+  t[1]! * n[0] + t[4]! * n[1] + t[7]! * n[2],
+  t[2]! * n[0] + t[5]! * n[1] + t[8]! * n[2],
+];
+
+interface Placed {
+  readonly at: Vec3;
+  readonly normal: Vec3;
+  /** How much larger than its sheet the board is here. */
+  readonly size: number;
+  /** 0 at the pole of the projection, where the board is infinitely far away. */
+  readonly open: number;
+}
+
+/** What the ring measures in four dimensions: the tube's circle and the long one, squares adding to 1. */
+function projected(pose: Pose, x: number, y: number): Placed {
+  const whole = Math.hypot(...pose.ring);
+  const [small, large] = [pose.ring[0] / whole, pose.ring[1] / whole];
+  const [u, v] = [x / pose.ring[1], y / pose.ring[0]];
+  const [c, s] = [Math.cos(pose.tip), Math.sin(pose.tip)];
+  const tipped = (a: Vec3, w: number): readonly [number, number, number, number] => [a[0], a[1], a[2] * c + w * s, w * c - a[2] * s];
+  const P = tipped([large * Math.sin(u), small * Math.sin(v), large * Math.cos(u)], small * Math.cos(v));
+  const N = tipped([-small * Math.sin(u), large * Math.sin(v), -small * Math.cos(u)], large * Math.cos(v));
+  const open = Math.max(1 - P[3], 1e-4);
+  const n = [0, 1, 2].map((axis) => N[axis]! * open + P[axis]! * N[3]);
+  const length = Math.hypot(...n) || 1;
+  const scale = pose.grow / open;
+  return {
+    at: [P[0] * scale, P[1] * scale, P[2] * scale],
+    normal: [n[0]! / length, n[1]! / length, n[2]! / length],
+    size: scale / whole,
+    open,
+  };
+}
+
+function rolled(pose: Pose, x: number, y: number): Placed {
+  const tube = smoothstep(0, 0.6, pose.roll);
+  const bend = smoothstep(0.35, 1, pose.roll);
+  if (tube < 0.002) return { at: [x, y, 0], normal: [0, 0, 1], size: 1, open: 1 };
+  const [small, large] = pose.ring;
+  const a = (y * tube) / small;
+  let normal: Vec3 = [0, Math.sin(a), Math.cos(a)];
+  let at: Vec3 = [x, (small / tube) * Math.sin(a), small * (tube - (2 * Math.sin(a / 2) ** 2) / tube)];
+  if (bend >= 0.002) {
+    const b = (x * bend) / large;
+    const far = large * (1 + (RING_SWELL - 1) * bend);
+    at = [
+      (far / bend + at[2]) * Math.sin(b),
+      at[1],
+      at[2] * Math.cos(b) - (far / bend) * 2 * Math.sin(b / 2) ** 2 + far * bend,
+    ];
+    normal = [normal[2] * Math.sin(b), normal[1], normal[2] * Math.cos(b)];
+  }
+  const four = smoothstep(0.7, 1, pose.roll);
+  let size = 1;
+  let open = 1;
+  if (four > 0) {
+    const other = projected(pose, x, y);
+    const mixed = (a: Vec3, b: Vec3): Vec3 => [a[0] + (b[0] - a[0]) * four, a[1] + (b[1] - a[1]) * four, a[2] + (b[2] - a[2]) * four];
+    at = mixed(at, other.at);
+    normal = mixed(normal, other.normal);
+    const length = Math.hypot(...normal) || 1;
+    normal = [normal[0] / length, normal[1] / length, normal[2] / length];
+    size += (other.size - 1) * four;
+    open += (other.open - 1) * four;
+  }
+  const held = turned(pose.turn, at);
+  return { at: [held[0], held[1] + RING_RAISE * bend * Math.cos(pose.tip) ** 2, held[2]], normal: turned(pose.turn, normal), size, open };
+}
+
+/** Where the centre of a cell is. */
+export function place(pose: Pose, p: SheetPoint): Placed {
+  const x = p[2] - pose.pan[0];
+  const y = p[3] - pose.pan[1];
+  const k = 1 - pose.flat;
+  if (k < 0.002) return rolled(pose, x, y);
+  const along = (ball: number, wall: number, span: number): number => {
+    const one = ball * (1 + (span - 1) * pose.flat);
+    const other = wall * (1 / span + (1 - 1 / span) * pose.flat);
+    return (one + (other - one) * pose.skin) * k;
+  };
+  const a = along(p[0], x, pose.span[0]);
+  const b = along(p[1], y, pose.span[1]);
+  const n: Vec3 = [Math.cos(b) * Math.sin(a), Math.sin(b), Math.cos(b) * Math.cos(a)];
+  const normal = turned(pose.turn, n);
+  return { at: [normal[0] / k, normal[1] / k, (normal[2] - 1) / k + k], normal, size: 1, open: 1 };
+}
+
+/** Where a point `height` above the board lands, in -1..1, or null when it faces away. */
+export function project(pose: Pose, p: SheetPoint, height: number): { x: number; y: number; depth: number; size: number } | null {
+  const { at, normal, size, open } = place(pose, p);
+  if (open < HORIZON) return null;
+  const q: Vec3 = [at[0] + normal[0] * height * size, at[1] + normal[1] * height * size, at[2] + normal[2] * height * size];
+  const facing =
+    normal[0] * (pose.eye[0] - q[0]) + normal[1] * (pose.eye[1] - q[1]) + normal[2] * (pose.eye[2] - q[2]);
+  const m = pose.matrix;
+  const depth = m[3]! * q[0] + m[7]! * q[1] + m[11]! * q[2] + m[15]!;
+  if (facing <= 0 || depth <= 0.05) return null;
+  return {
+    x: (m[0]! * q[0] + m[4]! * q[1] + m[8]! * q[2]) / depth,
+    y: (m[1]! * q[0] + m[5]! * q[1] + m[9]! * q[2]) / depth,
+    depth,
+    size,
+  };
+}

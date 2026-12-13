@@ -180,12 +180,13 @@ describe('attention field', () => {
     expect(field.shares()[1]!).toBeGreaterThan(field.shares()[0]!);
   });
 
-  it('decays back to resting salience', () => {
+  it('decays, leaving a little of the interest behind', () => {
     const field = new AttentionField([0.5, 0.5], { wander: false, maxShare: 1 });
     field.attend(0, 4);
     expect(field.shares()[0]!).toBeGreaterThan(0.8);
     field.advance(300_000);
-    expect(field.shares()[0]!).toBeCloseTo(0.5, 6);
+    expect(field.shares()[0]!).toBeGreaterThan(0.5);
+    expect(field.shares()[0]!).toBeLessThan(0.6);
   });
 
   it('tours every item when idle, most salient first, and stops for a person', () => {

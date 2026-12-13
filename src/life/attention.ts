@@ -6,6 +6,9 @@
  * every `halfLifeMs`. Income is the board's whole attention budget split by those shares:
  * attention is finite, so one thing growing is something else shrinking.
  *
+ * Interest also lasts: each look lifts the item's resting salience a little, so what a person
+ * keeps returning to settles at a larger size than it came with.
+ *
  * When nobody is looking, the board looks for itself: a wandering gaze fixates the most
  * salient item, then inhibits its return (Itti and Koch's winner-take-all with inhibition
  * of return), so it tours the page in order of importance instead of staring. Any real
@@ -29,6 +32,14 @@ const MAX_CHARGE = 12;
 const FLOOR = 0.02;
 /** How fast attending to one item takes charge from the others. */
 const SHIFT = 0.35;
+/** What one look adds to the resting salience, and how far looking can lift it. */
+const LEARN = 0.04;
+const MAX_SALIENCE = 2;
+/** Being in front of someone is worth a little: one look's charge in this long, up to a limit. */
+const SEEN_MS = 4000;
+const SEEN_CHARGE = 1.5;
+/** Turned away from, charge halves this fast. */
+const HIDDEN_HALF_LIFE_MS = 2500;
 
 export class AttentionField {
   private readonly salience: number[];
@@ -48,7 +59,7 @@ export class AttentionField {
       halfLifeMs: 9000,
       idleAfterMs: 6000,
       fixationMs: 4200,
-      inhibitionHalfLifeMs: 30000,
+      inhibitionHalfLifeMs: 120_000,
       gazeCharge: 2.4,
       maxShare: 0.2,
       wander: true,
@@ -77,12 +88,26 @@ export class AttentionField {
   attend(item: number, amount: number): void {
     if (!(this.salience[item]! > 0) || !(amount > 0)) return;
     this.charge[item] = Math.min(MAX_CHARGE, this.charge[item]! + amount);
+    this.salience[item] = Math.max(this.salience[item]!, Math.min(MAX_SALIENCE, this.salience[item]! + LEARN * amount));
     this.wake();
     // Attention moves, it is not added: looking here is looking away from there.
     const kept = Math.exp(-SHIFT * amount);
     for (let other = 0; other < this.charge.length; other += 1) {
       if (other !== item) this.charge[other] = this.charge[other]! * kept;
     }
+  }
+
+  /**
+   * A person has the board in front of them: `facing` says how squarely each item is shown,
+   * 1 in the middle to 0 out of sight. What is shown gains a little; what was turned away loses.
+   */
+  see(facing: readonly number[], deltaMs: number): void {
+    const dt = Math.max(0, deltaMs);
+    facing.forEach((shown, item) => {
+      const charge = this.charge[item]!;
+      if (shown > 0 && this.salience[item]! > 0) this.charge[item] = Math.max(charge, Math.min(SEEN_CHARGE * shown, charge + (shown * dt) / SEEN_MS));
+      else this.charge[item] = charge * 2 ** (-dt / HIDDEN_HALF_LIFE_MS);
+    });
   }
 
   /** A person is here, even if not looking at any item: the gaze stops wandering. */

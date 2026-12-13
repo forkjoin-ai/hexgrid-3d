@@ -28,6 +28,8 @@ export interface LifeTopology {
   readonly neighbors: ReadonlyArray<readonly number[]>;
   /** Cell centres on the unit sphere; used to grow territories as discs, not stars. */
   readonly centers: ReadonlyArray<readonly [number, number, number]>;
+  /** On a board whose edges meet: how far across and up before coming back to the same place. */
+  readonly period?: readonly [number, number];
 }
 
 export interface LifeRule {
@@ -107,11 +109,16 @@ export function bury(state: LifeState, item: number): LifeState {
 }
 
 /** Squared chord on the unit sphere, quantized so ordering is integer-exact. */
-function distanceKey(topology: LifeTopology, a: number, b: number): number {
+/** The short way from one place to another on a line that comes back every `period`. */
+export const wrapped = (gap: number, period: number): number => gap - period * Math.round(gap / period);
+
+/** Squared distance between two cells, as a whole number so that ties are exact. */
+export function distanceKey(topology: LifeTopology, a: number, b: number): number {
   const p = topology.centers[a]!;
   const q = topology.centers[b]!;
-  const x = p[0] - q[0];
-  const y = p[1] - q[1];
+  const { period } = topology;
+  const x = period === undefined ? p[0] - q[0] : wrapped(p[0] - q[0], period[0]);
+  const y = period === undefined ? p[1] - q[1] : wrapped(p[1] - q[1], period[1]);
   const z = p[2] - q[2];
   return Math.round((x * x + y * y + z * z) * 1e6);
 }
@@ -250,6 +257,44 @@ export function stepLife(
     captures,
     deaths,
   };
+}
+
+/**
+ * The same game on other ground. Every item keeps its nucleus and as many cells as it had,
+ * gathered round that nucleus by the new neighbours and distances.
+ */
+export function resettle(topology: LifeTopology, state: LifeState, rule = ATTENTION_LIFE_RULE): LifeState {
+  const left = Array.from(territory(state));
+  const owner = new Int32Array(state.owner.length).fill(EMPTY);
+  const grace = new Int32Array(owner.length);
+  const take = (cell: number, item: number): void => {
+    owner[cell] = item;
+    grace[cell] = rule.grace;
+    left[item]! -= 1;
+  };
+  const wanted: Array<{ item: number; cell: number; pull: number }> = [];
+  state.nucleus.forEach((nucleus, item) => {
+    if (nucleus === EMPTY) return;
+    const size = left[item]!;
+    take(nucleus, item);
+    owner.forEach((_, cell) => {
+      // Nearness in units of the item's own size, so that borders fall between neighbours.
+      if (cell !== nucleus) wanted.push({ item, cell, pull: distanceKey(topology, cell, nucleus) / size });
+    });
+  });
+  wanted.sort((a, b) => a.pull - b.pull || a.item - b.item || a.cell - b.cell);
+  for (const { item, cell } of wanted) if (owner[cell] === EMPTY && left[item]! > 0) take(cell, item);
+  // What a neighbour cut off would starve at once; leave it empty to begin with.
+  state.nucleus.forEach((nucleus, item) => {
+    if (nucleus === EMPTY) return;
+    const joined = new Set(connected(topology, owner, nucleus, item));
+    owner.forEach((held, cell) => {
+      if (held !== item || joined.has(cell)) return;
+      owner[cell] = EMPTY;
+      grace[cell] = 0;
+    });
+  });
+  return { ...state, owner, grace };
 }
 
 /** Cells held by each item. */

@@ -1,0 +1,75 @@
+import { describe, expect, it } from 'bun:test';
+import { lookFrom, place, project, turnTo, type Pose, type SheetPoint } from '../../src/life/pose';
+
+const base: Pose = {
+  flat: 0, skin: 0, pan: [0, 0], span: [0.6, 0.67], roll: 0, ring: [0.33, 0.54], tip: 0, grow: 0.55, turn: turnTo(0, 0), ...lookFrom(0, 0, 4, 1.6),
+};
+const point: SheetPoint = [2.1, -0.4, 1.1, -0.2];
+const close = (a: readonly number[], b: readonly number[], digits = 4): void =>
+  a.forEach((value, axis) => expect(value).toBeCloseTo(b[axis]!, digits));
+
+describe('the pose', () => {
+  it('is the unit sphere at one end and the flat wall at the other', () => {
+    const ball = place(base, point);
+    close(ball.at, [Math.cos(-0.4) * Math.sin(2.1), Math.sin(-0.4), Math.cos(-0.4) * Math.cos(2.1)]);
+    close(ball.at, ball.normal);
+    close(place({ ...base, flat: 1, skin: 1, pan: [0.1, 0] }, point).at, [1.0, -0.2, 0]);
+  });
+
+  it('arrives at the wall without a jump', () => {
+    close(place({ ...base, flat: 0.9975, skin: 1 }, point).at, [1.1, -0.2, 0], 2);
+  });
+
+  it('brings what it turns to into the middle, and hides what faces away', () => {
+    const seen = project({ ...base, turn: turnTo(2.1, -0.4) }, point, 0)!;
+    expect(seen.x).toBeCloseTo(0, 5);
+    expect(seen.y).toBeCloseTo(0, 5);
+    expect(project({ ...base, turn: turnTo(2.1 + Math.PI, 0.4) }, point, 0)).toBeNull();
+  });
+
+  it('leaves the wall for the ring without a jump, and the ring closes both ways', () => {
+    const wall = { ...base, flat: 1, skin: 1 };
+    close(place({ ...wall, roll: 0.03 }, point).at, [1.1, -0.2, 0], 1);
+    const ring = { ...wall, roll: 1 };
+    const round = (x: number, y: number): SheetPoint => [0, 0, x, y];
+    const here = place(ring, round(0.4, 0.3));
+    for (const [x, y] of [[2 * Math.PI * 0.54, 0], [0, 2 * Math.PI * 0.33]] as const) {
+      const there = place(ring, round(0.4 + x, 0.3 + y));
+      close(there.at, here.at);
+      close(there.normal, here.normal);
+    }
+  });
+
+  it('is unstretched in four dimensions, so hexagons keep their shape in three, however it is tipped', () => {
+    const step = 1e-4;
+    for (const tip of [0, 0.4, 0.9, 1.3, Math.PI / 2]) {
+      const ring = { ...base, flat: 1, skin: 1, roll: 1, tip, turn: turnTo(0, 0.8) };
+      for (const [x, y] of [[0.4, 0.3], [-1.1, -0.7], [1.5, 0.9]] as const) {
+        const here = place(ring, [0, 0, x, y]);
+        const along = place(ring, [0, 0, x + step, y]).at.map((value, axis) => (value - here.at[axis]!) / step);
+        const up = place(ring, [0, 0, x, y + step]).at.map((value, axis) => (value - here.at[axis]!) / step);
+        const dot = (a: readonly number[], b: readonly number[]): number => a.reduce((sum, value, axis) => sum + value * b[axis]!, 0);
+        expect(Math.hypot(...along) / here.size).toBeCloseTo(1, 2);
+        expect(Math.hypot(...up) / here.size).toBeCloseTo(1, 2);
+        expect(dot(along, up) / here.size ** 2).toBeCloseTo(0, 2);
+        // The front stays the front: along x up = normal.
+        const cross = [along[1]! * up[2]! - along[2]! * up[1]!, along[2]! * up[0]! - along[0]! * up[2]!, along[0]! * up[1]! - along[1]! * up[0]!];
+        expect(dot(cross, here.normal) / here.size ** 2).toBeCloseTo(1, 2);
+      }
+    }
+  });
+
+  it('ends with the viewer inside the tube', () => {
+    // From the middle of the tube, the board is in front, behind, above and below, all facing in.
+    const inside = { ...base, flat: 1, skin: 1, roll: 1, tip: Math.PI / 2, grow: 1 };
+    for (const x of [0, Math.PI * 0.54]) {
+      for (const y of [0, 0.5, -0.5, 1]) {
+        const { at, normal } = place(inside, [0, 0, x, y]);
+        // The tube's own middle is the unit circle in the plane of y and z.
+        const ray = Math.hypot(at[1], at[2]) || 1;
+        const middle = [0, at[1] / ray, at[2] / ray];
+        expect(normal.reduce((sum, value, axis) => sum + value * (middle[axis]! - at[axis]!), 0)).toBeGreaterThan(0);
+      }
+    }
+  });
+});

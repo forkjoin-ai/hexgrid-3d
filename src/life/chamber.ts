@@ -5,8 +5,13 @@
  * when there are none, in the places of whatever is being attended to least.
  *
  * `createChamber(canvas, options)` wires the pieces: the rule (`attention-life.ts`), where
- * attention comes from (`attention.ts`), what each item shows (`media.ts`) and the sphere
- * (`renderer.ts`). It owns the camera, the pointer and the clock, and no DOM but the canvas.
+ * attention comes from (`attention.ts`), what each item shows (`media.ts`), the shapes the
+ * board can take (`wall.ts`, `pose.ts`) and the picture (`renderer.ts`). It owns the camera,
+ * the pointer and the clock, and no DOM but the canvas.
+ *
+ * HANDS. Drag moves the board. A tap chooses an item and a second tap opens it; a long press
+ * goes into it. Pulling past the edge of what can be moved travels: past the left edge is
+ * back, past the right is forward, past the top is refresh.
  */
 
 import { generateGeoHexSphere } from '@a0n/aeon-3d/geohex-wasm';
@@ -16,10 +21,13 @@ import {
   EMPTY,
   bury,
   createLife,
+  distanceKey,
   placeNuclei,
+  resettle,
   seed,
   stepLife,
   territory,
+  wrapped,
   type LifeState,
   type LifeTopology,
 } from './attention-life';
@@ -33,7 +41,22 @@ import {
   type MediaArm,
   type TritonDecoders,
 } from './media';
-import { BoardRenderer, MAX_ITEMS, type TerritoryFrame } from './renderer';
+import { FIELD_OF_VIEW, FOCAL, RING_SWELL, lookFrom, place, project, turnTo, type Pose, type SheetPoint, type Vec3 } from './pose';
+import { BoardRenderer, MAX_ITEMS, type BoardSheet, type TerritoryFrame } from './renderer';
+import { buildWall } from './wall';
+
+/**
+ * The same cells as a ball, as a flat wall, as that wall rolled up into a ring (a torus), or that
+ * ring turned through the fourth dimension until the viewer is inside its tube.
+ */
+export type ChamberView = 'sphere' | 'wall' | 'ring' | 'inside';
+/** In the order one turns into the next; a change passes through what lies between. */
+const FORM = { sphere: 0, wall: 1, ring: 2, inside: 3 } as const;
+/** How far the ring leans towards the viewer, radians. */
+const RING_TILT = 0.82;
+/** Left alone, the ring goes slowly in and out; one way takes this long. */
+const DRIFT_MS = 40_000;
+export type ChamberTravel = 'back' | 'forward' | 'refresh';
 
 export interface ChamberOptions {
   /** How many items can be here at once. */
@@ -48,8 +71,21 @@ export interface ChamberOptions {
   readonly reducedMotion?: boolean;
   /** An item became, or stopped being, the one under attention (-1 for none). */
   readonly onFocus?: (item: number) => void;
-  /** An item was asked for: a click on the item already in focus. */
+  /** An item was asked for: a tap on the item already in focus. */
   readonly onOpen?: (item: number) => void;
+  /** A person, not the wandering gaze, attended to an item; 1 is roughly a deliberate look. */
+  readonly onLook?: (item: number, amount: number) => void;
+  /**
+   * While a person is here, a few times a second: how squarely an item is in front of them, 1 in
+   * the middle to 0 out of sight, and for how long.
+   */
+  readonly onSee?: (item: number, facing: number, ms: number) => void;
+  /** An item was held down. */
+  readonly onHold?: (item: number) => void;
+  /** The board is being pulled past an edge; at `amount` 1 letting go will travel. */
+  readonly onPull?: (way: ChamberTravel | null, amount: number) => void;
+  readonly onTravel?: (way: ChamberTravel) => void;
+  readonly view?: ChamberView;
   /** The board's own gaze came to rest on an item, with nobody at the controls. */
   readonly onGaze?: (item: number) => void;
 }
@@ -76,6 +112,9 @@ export interface ChamberReport {
   }>;
   readonly focus: number;
   readonly frameMs: number;
+  readonly view: ChamberView;
+  /** True while the board is changing shape. */
+  readonly moving: boolean;
 }
 
 export interface Chamber {
@@ -90,16 +129,31 @@ export interface Chamber {
   attend(item: number, amount?: number): void;
   /** Attend to an item and turn the sphere to face it; -1 lets go. */
   focus(item: number): void;
+  /** Change shape. The same cells move over, and the game goes on. */
+  show(view: ChamberView): void;
+  zoomBy(factor: number): void;
+  /** Back to the whole board, straight on. */
+  home(): void;
+  /** Stop the clock (the board is out of sight), or start it again. */
+  pause(paused: boolean): void;
   report(): ChamberReport;
   dispose(): void;
 }
 
-type Vec3 = [number, number, number];
-const FIELD_OF_VIEW = (34 * Math.PI) / 180;
 const MAX_PLAYING = 4;
 const DRAG_PX = 5;
+const HOLD_MS = 480;
+/** How far past an edge the board must be pulled to travel. */
+const PULL_PX = 110;
+const MORPH_MS = 1500;
+const MIN_ZOOM = 0.6;
+const MAX_ZOOM = 5;
 /** A pointer left lying on the board stops counting as a look after this long. */
 const STARE_MS = 5000;
+/** The item in focus holds attention this long after anyone last did anything. */
+const PRESENCE_MS = 20_000;
+/** How often what is in front of a person is taken stock of. */
+const SEE_MS = 250;
 
 function normalize(v: Vec3): Vec3 {
   const length = Math.hypot(v[0], v[1], v[2]) || 1;
@@ -110,50 +164,52 @@ function angleDelta(from: number, to: number): number {
   return Math.atan2(Math.sin(to - from), Math.cos(to - from));
 }
 
-/** The camera orbits at `distance`, looking at the centre of the sphere, north up. */
-function lookFrom(yaw: number, pitch: number, distance: number, aspect: number) {
-  const back: Vec3 = [Math.cos(pitch) * Math.sin(yaw), Math.sin(pitch), Math.cos(pitch) * Math.cos(yaw)];
-  const right: Vec3 = [Math.cos(yaw), 0, -Math.sin(yaw)];
-  const up: Vec3 = [
-    back[1] * right[2] - back[2] * right[1],
-    back[2] * right[0] - back[0] * right[2],
-    back[0] * right[1] - back[1] * right[0],
-  ];
-  const f = 1 / Math.tan(FIELD_OF_VIEW / 2);
-  const near = 0.05;
-  const far = distance + 2;
-  const a = (far + near) / (near - far);
-  const b = (2 * far * near) / (near - far);
-  const sx = f / aspect;
-  // prettier-ignore
-  const matrix = new Float32Array([
-    sx * right[0], f * up[0], a * back[0], -back[0],
-    sx * right[1], f * up[1], a * back[1], -back[1],
-    sx * right[2], f * up[2], a * back[2], -back[2],
-    0, 0, -a * distance + b, distance,
-  ]);
-  const eye: Vec3 = [back[0] * distance, back[1] * distance, back[2] * distance];
-  return { matrix, eye, right, up, back, f };
-}
+const clamp = (value: number, low: number, high: number): number => Math.max(low, Math.min(high, value));
+const mix = (a: number, b: number, t: number): number => a + (b - a) * t;
+const smooth = (t: number): number => t * t * (3 - 2 * t);
+
+/** The sphere with its tallest cells. */
+const OUTER_RADIUS = 1.085;
 
 export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions): Chamber {
   const capacity = Math.max(1, Math.min(MAX_ITEMS, options.capacity ?? 28));
   const reduced = options.reducedMotion ?? false;
   const sphere = generateGeoHexSphere(options.frequency ?? 12);
   const cells = sphere.cells;
-  const topology: LifeTopology = {
+  const round: LifeTopology = {
     neighbors: cells.map((cell) => cell.neighbors),
     centers: cells.map((cell) => cell.center),
   };
+  const wall = buildWall(cells);
+  const middles = cells.map((cell, index): SheetPoint => {
+    const [x, y, z] = cell.center;
+    const flat = wall.topology.centers[index]!;
+    return [Math.atan2(x, z), Math.asin(clamp(y, -1, 1)), flat[0], flat[1]];
+  });
+  const sheet: BoardSheet = { wall, across: wall.sphereAcross, middles };
+  // Whose neighbours count follows the view.
+  let view: ChamberView = options.view ?? 'sphere';
+  const topology = (): LifeTopology => (view === 'sphere' ? round : view === 'wall' ? wall.topology : wall.ring);
+  const { period } = wall.ring;
+  const ringSize = [period[1] / (2 * Math.PI), period[0] / (2 * Math.PI)] as const;
+  const inFour = [ringSize[0] / Math.hypot(...ringSize), ringSize[1] / Math.hypot(...ringSize)] as const;
+  const ringGrow = ((ringSize[1] * RING_SWELL + ringSize[0]) * (1 - inFour[0])) / inFour[1];
+  /** The short way along an axis of the sheet, where its edges meet. */
+  const ringed = (): boolean => FORM[view] >= FORM.ring;
+  const short = (gap: number, axis: 0 | 1): number => (ringed() ? wrapped(gap, period[axis]) : gap);
   const attention = new AttentionField(new Array<number>(capacity).fill(0), {
     ...options.attention,
     wander: !reduced && (options.attention?.wander ?? true),
   });
   const budget = Math.round(cells.length * (options.fill ?? 0.72) * ATTENTION_LIFE_RULE.rent[5]!);
 
-  let renderer = new BoardRenderer(canvas, cells, capacity);
+  let renderer = new BoardRenderer(canvas, sheet, capacity);
   // Every place is chosen once; an empty one is a nucleus nobody holds.
-  const homes = placeNuclei(topology, new Array<number>(capacity).fill(0));
+  const homes = placeNuclei(round, new Array<number>(capacity).fill(0));
+  // ...and has to have neighbours in every view.
+  homes.forEach((home, index) => {
+    if (wall.spare.includes(home)) homes[index] = cells[home]!.neighbors.find((cell) => !homes.includes(cell) && !wall.spare.includes(cell))!;
+  });
   let life: LifeState = { ...createLife(cells.length, []), nucleus: homes.map(() => EMPTY) };
   const before = Int32Array.from(life.owner);
   const progress = new Float32Array(cells.length).fill(1);
@@ -198,37 +254,67 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
 
   // ---- territories -------------------------------------------------------------------
   let counts = territory(life);
-  const frames: Array<{ center: Vec3; radius: number }> = homes.map((cell) => ({
+  interface Ground {
+    center: Vec3;
+    radius: number;
+    /** On the wall: x, y, radius. */
+    wall: Vec3;
+  }
+  const groundAt = (cell: number): Ground => ({
     center: [...cells[cell]!.center] as Vec3,
     radius: 0.05,
-  }));
-  const targets = frames.map((frame) => ({ center: [...frame.center] as Vec3, radius: frame.radius }));
+    wall: [middles[cell]![2], middles[cell]![3], wall.cellRadius],
+  });
+  const frames = homes.map(groundAt);
+  const targets = homes.map(groundAt);
+  /** The cell in the middle of each territory. */
+  const anchors = [...homes];
 
   const measure = (): void => {
     counts = territory(life);
-    const sums = homes.map((): Vec3 => [0, 0, 0]);
+    const held: number[][] = homes.map(() => []);
     life.owner.forEach((item, cell) => {
-      if (item === EMPTY) return;
-      const sum = sums[item]!;
-      const center = cells[cell]!.center;
-      for (const axis of [0, 1, 2] as const) sum[axis] += center[axis];
+      if (item !== EMPTY) held[item]!.push(cell);
     });
     targets.forEach((target, item) => {
-      if (counts[item] === 0) return;
-      target.center = normalize(sums[item]!);
-      // The radius of a round cap with this many cells, against how far the cells really reach.
-      const round = Math.acos(Math.max(-1, 1 - (2 * counts[item]!) / cells.length));
-      let reach = 0;
-      if ((slots[item]?.media?.arm ?? 'text') !== 'text') {
-        life.owner.forEach((held, cell) => {
-          if (held !== item) return;
-          const c = cells[cell]!.center;
-          const dot = c[0] * target.center[0] + c[1] * target.center[1] + c[2] * target.center[2];
-          reach = Math.max(reach, Math.acos(Math.min(1, dot)));
-        });
+      const mine = held[item]!;
+      if (mine.length === 0) return;
+      const sum: Vec3 = [0, 0, 0];
+      const [, , fromX, fromY] = middles[mine[0]!]!;
+      let x = 0;
+      let y = 0;
+      for (const cell of mine) {
+        const center = cells[cell]!.center;
+        for (const axis of [0, 1, 2] as const) sum[axis] += center[axis];
+        x += short(middles[cell]![2] - fromX, 0);
+        y += short(middles[cell]![3] - fromY, 1);
       }
+      const center = normalize(sum);
+      x = short(fromX + x / mine.length, 0);
+      y = short(fromY + y / mine.length, 1);
+      // How far the cells really reach, against the radius of a round patch with as many.
+      let reach = 0;
+      let reachFlat = 0;
+      let nearest = Infinity;
+      for (const cell of mine) {
+        const c = cells[cell]!.center;
+        const angle = Math.acos(Math.min(1, c[0] * center[0] + c[1] * center[1] + c[2] * center[2]));
+        const flat = Math.hypot(short(middles[cell]![2] - x, 0), short(middles[cell]![3] - y, 1));
+        reach = Math.max(reach, angle);
+        reachFlat = Math.max(reachFlat, flat);
+        const off = view === 'sphere' ? angle : flat;
+        if (off < nearest) {
+          nearest = off;
+          anchors[item] = cell;
+        }
+      }
+      const cap = Math.acos(Math.max(-1, 1 - (2 * mine.length) / cells.length));
+      const disc = wall.cellRadius * Math.sqrt((mine.length * 1.5 * Math.sqrt(3)) / Math.PI);
       // A picture covers its ground; a card must stay whole, so it keeps to the round part.
-      target.radius = Math.max(round * 0.98, reach * 0.95);
+      const picture = (slots[item]?.media?.arm ?? 'text') !== 'text';
+      target.center = center;
+      target.radius = Math.max(cap * 0.98, picture ? reach * 0.95 : 0);
+      target.wall = [x, y, Math.max(disc * 0.98, picture ? reachFlat * 0.98 : 0)];
     });
   };
   measure();
@@ -243,7 +329,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     life = next;
   };
   const generation = (): void => {
-    const step = stepLife(topology, life, attention.income(budget));
+    const step = stepLife(topology(), life, attention.income(budget));
     become(step.state);
     tally.births += step.births;
     tally.captures += step.captures;
@@ -251,68 +337,202 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     measure();
   };
 
-  // ---- camera ------------------------------------------------------------------------
-  let yaw = 0;
-  let pitch = 0.18;
+  // ---- shape and camera --------------------------------------------------------------
+  /** 0 a sphere, 1 a wall, 2 a ring, 3 inside it, and everything in between. */
+  let form: number = FORM[view];
+  let formFrom = form;
+  let formLeft = 0;
+  let drift = 1;
+
+  /** What the hand has done in each view: sphere yaw and pitch, wall pan, ring turn and roll. */
+  const rolledBy: [number, number] = [0, 0];
+  const hand: Record<ChamberView, [number, number]> = { sphere: [0, 0.18], wall: [0, 0], ring: rolledBy, inside: rolledBy };
   let zoom = 1;
-  let spin = 0;
-  let aim: { yaw: number; pitch: number } | null = null;
+  let spin: [number, number] = [0, 0];
+  let aim: [number, number] | null = null;
   let focused = -1;
   let hovered = -1;
   let pointer: { x: number; y: number } | null = null;
   let pointerMovedAt = 0;
-  const drags = new Map<number, { x: number; y: number; startX: number; startY: number; moved: boolean }>();
+  let lastActAt = -Infinity;
+  let clipped = '';
+  let paused = false;
+  interface Drag {
+    x: number;
+    y: number;
+    readonly startX: number;
+    readonly startY: number;
+    readonly since: number;
+    moved: boolean;
+    held: boolean;
+  }
+  const drags = new Map<number, Drag>();
+  const pull: [number, number] = [0, 0];
 
-  const distance = (): number => {
-    const aspect = Math.max(0.1, canvas.clientWidth / Math.max(1, canvas.clientHeight));
-    // Fit the sphere (radius ~1.1 with raised cells) in the shorter direction.
-    const half = Math.min(FIELD_OF_VIEW / 2, Math.atan(Math.tan(FIELD_OF_VIEW / 2) * aspect));
-    return 1.09 / Math.sin(half) / zoom;
+  const aspect = (): number => Math.max(0.1, canvas.clientWidth / Math.max(1, canvas.clientHeight));
+  const ringDistance = (): number => {
+    const wide = ringSize[1] * RING_SWELL + ringSize[0] + 0.17;
+    const high = ringSize[1] * RING_SWELL * Math.sin(RING_TILT) + ringSize[0] + 0.17;
+    return Math.max(high, wide / aspect()) * FOCAL + 0.5;
   };
-  const camera = () =>
-    lookFrom(yaw, pitch, distance(), Math.max(0.1, canvas.clientWidth / Math.max(1, canvas.clientHeight)));
+  const distance = (form: number): number => {
+    // Fit the sphere (radius ~1.1 with raised cells) in the shorter direction.
+    const half = Math.min(FIELD_OF_VIEW / 2, Math.atan(Math.tan(FIELD_OF_VIEW / 2) * aspect()));
+    const ball = 1.09 / Math.sin(half);
+    // The wall fills the height; a narrow window sees part of it and moves across. Halfway,
+    // the sheet needs a little more room than either.
+    const bent = 1.32 * FOCAL + 0.4;
+    const flat = (wall.height / 2) * 1.04 * FOCAL;
+    const at = form < 0.5 ? mix(ball, bent, form * 2) : form < 1 ? mix(bent, flat, form * 2 - 1) : mix(flat, ringDistance(), Math.min(1, form - 1));
+    return at / zoom;
+  };
+  /** How far the hand can go in this view. */
+  const reachOf = (which: ChamberView): [number, number] => {
+    if (which === 'sphere') return [Infinity, 1.35];
+    // A ring has no edges.
+    if (which === 'ring' || which === 'inside') return [Infinity, Infinity];
+    const high = ((wall.height / 2) * 1.04) / zoom;
+    return [Math.max(0, wall.width / 2 - high * aspect() * 0.97), Math.max(0, wall.height / 2 - high * 0.97)];
+  };
+  const pose = (now = form): Pose => {
+    const flat = Math.min(1, now);
+    const roll = clamp(now - 1, 0, 1);
+    const tip = (Math.max(0, now - 2) * Math.PI) / 2;
+    // The pictures change projection quickly, in the middle of the move.
+    const skin = smooth(clamp(flat * 2 - 0.5, 0, 1));
+    // The sphere's turn fades out as it unrolls, and the pan fades in as it flattens.
+    const ball = Math.max(0, 1 - 2 * flat) ** 2;
+    const flatness = smooth(flat) * skin;
+    const yaw = Math.atan2(Math.sin(hand.sphere[0]), Math.cos(hand.sphere[0]));
+    const { matrix, eye } = lookFrom(0, 0, distance(now), aspect());
+    const unit = (2 * distance(now)) / FOCAL / Math.max(1, canvas.clientHeight);
+    const [wide, high] = reachOf('wall');
+    return {
+      flat,
+      skin,
+      roll,
+      ring: ringSize,
+      tip,
+      // The size the ring has in space, and from inside, one that leaves the viewer room in the tube.
+      grow: mix(ringGrow, ringDistance() / 2.4, Math.sin(tip) ** 2),
+      span: [wall.width / (2 * Math.PI), wall.height / Math.PI],
+      matrix,
+      eye,
+      turn: turnTo(yaw * ball, hand.sphere[1] * ball + RING_TILT * smooth(roll)),
+      // A pull past the edge gives a little, so it can be felt before it is let go.
+      pan: [
+        mix((clamp(hand.wall[0], -wide, wide) - pull[0] * 0.3 * unit) * flatness, wrapped(hand.ring[0], period[0]), smooth(roll)),
+        mix((clamp(hand.wall[1], -high, high) + pull[1] * 0.3 * unit) * flatness, wrapped(hand.ring[1], period[1]), smooth(roll)),
+      ],
+    };
+  };
 
   const setFocus = (item: number): void => {
     if (item === focused) return;
     focused = item;
     options.onFocus?.(item);
   };
+  /** The part of an unturned ring that faces the viewer most squarely, nearest first. */
+  const ringFront = (at: number): [number, number] => {
+    const now: Pose = { ...pose(at), pan: [0, 0] };
+    let best: [number, number] = [0, 0];
+    let bestScore = -Infinity;
+    for (let u = -24; u < 24; u += 1) {
+      for (let v = -24; v < 24; v += 1) {
+        const point = [(period[0] * u) / 48, (period[1] * v) / 48] as [number, number];
+        const { at: there, normal, open } = place(now, [0, 0, ...point]);
+        const to = [now.eye[0] - there[0], now.eye[1] - there[1], now.eye[2] - there[2]] as const;
+        const away = Math.hypot(...to);
+        const square = (normal[0] * to[0] + normal[1] * to[1] + normal[2] * to[2]) / away;
+        const score = square - (0.5 * away) / now.eye[2];
+        if (open < 0.1 || square <= 0 || score <= bestScore) continue;
+        bestScore = score;
+        best = point;
+      }
+    }
+    return best;
+  };
+  /** Where the hand would have to be for an item to be in the middle. */
+  const facing = (which: ChamberView, item: number): [number, number] => {
+    const { center, wall: flat } = targets[item]!;
+    if (which === 'sphere') return [Math.atan2(center[0], center[2]), clamp(Math.asin(center[1]), -1.1, 1.1)];
+    if (which === 'ring' || which === 'inside') {
+      const front = ringFront(formLeft > 0 ? FORM[which] : form);
+      return [flat[0] - front[0], flat[1] - front[1]];
+    }
+    const [wide, high] = reachOf('wall');
+    return [clamp(flat[0], -wide, wide), clamp(flat[1], -high, high)];
+  };
   const face = (item: number): void => {
-    const [x, y, z] = targets[item]!.center;
-    aim = { yaw: Math.atan2(x, z), pitch: Math.max(-1.1, Math.min(1.1, Math.asin(y))) };
+    aim = facing(view, item);
     if (reduced) {
-      yaw = aim.yaw;
-      pitch = aim.pitch;
+      hand[view] = aim;
       aim = null;
     }
   };
 
-  /** The cell under a canvas point, by ray and sphere. */
-  const pick = (x: number, y: number): number => {
-    const view = camera();
-    const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
-    const px = ((2 * x) / Math.max(1, canvas.clientWidth) - 1) * (aspect / view.f);
-    const py = (1 - (2 * y) / Math.max(1, canvas.clientHeight)) / view.f;
-    const ray = normalize([
-      view.right[0] * px + view.up[0] * py - view.back[0],
-      view.right[1] * px + view.up[1] * py - view.back[1],
-      view.right[2] * px + view.up[2] * py - view.back[2],
-    ]);
-    const radius = 1.04;
-    const along = -(ray[0] * view.eye[0] + ray[1] * view.eye[1] + ray[2] * view.eye[2]);
-    const missSquared = view.eye[0] ** 2 + view.eye[1] ** 2 + view.eye[2] ** 2 - along ** 2;
-    if (missSquared > radius * radius) return -1;
-    const t = along - Math.sqrt(radius * radius - missSquared);
-    const hit: Vec3 = [view.eye[0] + ray[0] * t, view.eye[1] + ray[1] * t, view.eye[2] + ray[2] * t];
-    let best = -1;
-    let bestDot = -Infinity;
-    cells.forEach((cell, index) => {
-      const dot = cell.center[0] * hit[0] + cell.center[1] * hit[1] + cell.center[2] * hit[2];
-      if (dot > bestDot) {
-        bestDot = dot;
-        best = index;
-      }
+  /** Move the board by a drag of this many pixels. Returns what the edges did not allow. */
+  const move = (dx: number, dy: number): [number, number] => {
+    const at = hand[view];
+    const reach = reachOf(view);
+    const least = Math.max(1, Math.min(canvas.clientWidth, canvas.clientHeight));
+    const flatUnit = view === 'sphere' ? 2.2 / least / zoom : (2 * distance(form)) / FOCAL / Math.max(1, canvas.clientHeight);
+    // The front of a ring is larger than the sheet it is made of: keep it under the finger.
+    const unit = flatUnit / (ringed() && formLeft === 0 ? place({ ...pose(), pan: [0, 0] }, [0, 0, 0, 0]).size : 1);
+    const wanted = [at[0] - dx * unit, at[1] + dy * unit] as const;
+    at[0] = clamp(wanted[0], -reach[0], reach[0]);
+    at[1] = clamp(wanted[1], -reach[1], reach[1]);
+    return [(at[0] - wanted[0]) / unit, (wanted[1] - at[1]) / unit];
+  };
+  const pulled = (): { way: ChamberTravel | null; amount: number } => {
+    const [x, y] = pull;
+    const way = Math.abs(x) > Math.abs(y) ? (x > 0 ? 'back' : 'forward') : y > 0 ? 'refresh' : null;
+    const past = (Math.max(Math.abs(x), y) - 12) / PULL_PX;
+    return way === null || past <= 0 ? { way: null, amount: 0 } : { way, amount: Math.min(1, past) };
+  };
+  const drag = (dx: number, dy: number): void => {
+    // Letting an edge pull back comes before moving the board again.
+    const given = [dx, dy].map((value, axis) => {
+      const held = pull[axis as 0 | 1];
+      if (held === 0 || Math.sign(value) === Math.sign(held)) return value;
+      const back = Math.min(Math.abs(value), Math.abs(held)) * Math.sign(held);
+      pull[axis as 0 | 1] -= back;
+      return value + back;
     });
+    const over = move(given[0]!, given[1]!);
+    pull[0] += over[0];
+    pull[1] += over[1];
+    const { way, amount } = pulled();
+    options.onPull?.(way, amount);
+  };
+  const setZoom = (next: number): void => {
+    // Further back than this from inside the ring, and the viewer is through its wall.
+    zoom = clamp(next, form > FORM.ring ? 0.8 : MIN_ZOOM, MAX_ZOOM);
+  };
+
+  /** The cell under a canvas point: the nearest one facing us, if it is near enough. */
+  const pick = (x: number, y: number): number => {
+    const now = pose();
+    const ratio = aspect();
+    const px = ((2 * x) / Math.max(1, canvas.clientWidth) - 1) * ratio;
+    const py = 1 - (2 * y) / Math.max(1, canvas.clientHeight);
+    const size = mix(Math.sqrt((4 * Math.PI) / cells.length / 2.598), wall.cellRadius, now.flat) * 1.15 * FOCAL;
+    // The near side of a ring hides its far side.
+    const under: Array<{ cell: number; gap: number; depth: number }> = [];
+    middles.forEach((middle, cell) => {
+      const at = project(now, middle, 0.04);
+      if (at === null) return;
+      const gap = Math.hypot(at.x * ratio - px, at.y - py);
+      if (gap < (size * at.size) / at.depth) under.push({ cell, gap, depth: at.depth });
+    });
+    const front = Math.min(...under.map(({ depth }) => depth)) + 0.3;
+    let best = -1;
+    let bestGap = Infinity;
+    for (const { cell, gap, depth } of under) {
+      if (depth > front || gap >= bestGap) continue;
+      bestGap = gap;
+      best = cell;
+    }
     return best;
   };
   const itemAt = (x: number, y: number): number => {
@@ -324,47 +544,77 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     const box = canvas.getBoundingClientRect();
     return { x: event.clientX - box.left, y: event.clientY - box.top };
   };
+  const look = (item: number, amount: number): void => {
+    attention.attend(item, amount);
+    options.onLook?.(item, amount);
+  };
   const onDown = (event: PointerEvent): void => {
+    if (event.button !== 0) return;
     const { x, y } = at(event);
-    drags.set(event.pointerId, { x, y, startX: x, startY: y, moved: false });
+    for (const other of drags.values()) other.moved = true;
+    drags.set(event.pointerId, { x, y, startX: x, startY: y, since: event.timeStamp, moved: drags.size > 0, held: false });
     canvas.setPointerCapture(event.pointerId);
-    spin = 0;
+    spin = [0, 0];
+    pull.fill(0);
     aim = null;
+    lastActAt = performance.now();
     attention.wake();
+    // A finger on something is interest in it, whatever the hand does next.
+    const touched = itemAt(x, y);
+    if (touched !== -1) look(touched, event.pointerType === 'mouse' ? 0.3 : 1);
+  };
+  /** Turn the ring through the fourth dimension by hand: two fingers twisting, or a drag with shift. */
+  const lean = (by: number): void => {
+    if (ringed() && formLeft === 0) form = clamp(form + by, FORM.ring, FORM.inside);
   };
   const onMove = (event: PointerEvent): void => {
     const next = at(event);
     pointer = event.pointerType === 'touch' ? null : next;
     pointerMovedAt = performance.now();
-    const drag = drags.get(event.pointerId);
-    if (drag === undefined) return;
+    lastActAt = pointerMovedAt;
+    const mine = drags.get(event.pointerId);
+    if (mine === undefined) return;
     const others = [...drags].filter(([id]) => id !== event.pointerId);
     if (others.length > 0) {
       const other = others[0]![1];
-      const was = Math.hypot(drag.x - other.x, drag.y - other.y);
+      const was = Math.hypot(mine.x - other.x, mine.y - other.y);
       const now = Math.hypot(next.x - other.x, next.y - other.y);
-      if (was > 0) zoom = Math.max(0.7, Math.min(3.5, (zoom * now) / was));
-      drag.moved = true;
-      other.moved = true;
-    } else if (drag.moved || Math.hypot(next.x - drag.startX, next.y - drag.startY) > DRAG_PX) {
-      drag.moved = true;
-      const turn = 2.2 / Math.max(1, Math.min(canvas.clientWidth, canvas.clientHeight)) / zoom;
-      const dx = (drag.x - next.x) * turn;
-      yaw += dx;
-      spin = reduced ? 0 : dx;
-      pitch = Math.max(-1.35, Math.min(1.35, pitch + (next.y - drag.y) * turn));
+      if (was > 0) setZoom((zoom * now) / was);
+      lean(angleDelta(Math.atan2(mine.y - other.y, mine.x - other.x), Math.atan2(next.y - other.y, next.x - other.x)));
+    } else if (!mine.held && (mine.moved || Math.hypot(next.x - mine.startX, next.y - mine.startY) > DRAG_PX)) {
+      mine.moved = true;
+      if (event.shiftKey && ringed()) lean((next.y - mine.y) / 160);
+      else drag(next.x - mine.x, next.y - mine.y);
+      spin = reduced ? [0, 0] : [next.x - mine.x, 0];
     }
-    drag.x = next.x;
-    drag.y = next.y;
+    mine.x = next.x;
+    mine.y = next.y;
     attention.wake();
   };
+  const letGo = (travel: boolean): void => {
+    const { way, amount } = pulled();
+    if (way === null) return;
+    options.onPull?.(null, 0);
+    spin = [0, 0];
+    if (travel && amount >= 1) options.onTravel?.(way);
+  };
   const onUp = (event: PointerEvent): void => {
-    const drag = drags.get(event.pointerId);
+    const mine = drags.get(event.pointerId);
     drags.delete(event.pointerId);
-    if (drag === undefined || drag.moved || event.type === 'pointercancel') return;
-    const item = itemAt(drag.x, drag.y);
+    if (mine === undefined || mine.held) return;
+    if (performance.now() - pointerMovedAt > 80) spin = [0, 0];
+    if (mine.moved || event.type === 'pointercancel') {
+      if (drags.size === 0) letGo(event.type !== 'pointercancel');
+      return;
+    }
+    const item = itemAt(mine.x, mine.y);
     if (item === -1) {
       setFocus(-1);
+      return;
+    }
+    // On a busy page no frame may have come round to notice the hold.
+    if (event.timeStamp - mine.since >= HOLD_MS) {
+      options.onHold?.(item);
       return;
     }
     if (item === focused) {
@@ -376,14 +626,37 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   const onLeave = (): void => {
     pointer = null;
   };
+  let swept = 0;
+  let sweptAt = 0;
   const onWheel = (event: WheelEvent): void => {
     event.preventDefault();
-    zoom = Math.max(0.7, Math.min(3.5, zoom * Math.exp(-event.deltaY * 0.0012)));
     attention.wake();
+    if (event.ctrlKey || Math.abs(event.deltaX) <= Math.abs(event.deltaY)) {
+      setZoom(zoom * Math.exp(-event.deltaY * (event.ctrlKey ? 0.01 : 0.0012)));
+      return;
+    }
+    // Two fingers sideways: across the wall while there is more of it, otherwise travel.
+    // One sweep travels once, however long its momentum lasts.
+    const now = performance.now();
+    if (now - sweptAt > 260) swept = 0;
+    sweptAt = now;
+    if (view === 'wall' && reachOf('wall')[0] > 0) {
+      const [over] = move(-event.deltaX, 0);
+      if (over === 0) return;
+    }
+    if (!Number.isFinite(swept)) return;
+    swept -= event.deltaX;
+    if (Math.abs(swept) < PULL_PX * 1.6) return;
+    options.onTravel?.(swept > 0 ? 'back' : 'forward');
+    swept = Infinity;
+  };
+  // A long press belongs to the board, not to the browser's menu.
+  const onMenu = (event: Event): void => {
+    if (drags.size > 0) event.preventDefault();
   };
   const onLost = (event: Event): void => event.preventDefault();
   const onRestored = (): void => {
-    renderer = new BoardRenderer(canvas, cells, capacity);
+    renderer = new BoardRenderer(canvas, sheet, capacity);
     slots.forEach((slot, item) => {
       if (slot !== null) renderer.upload(item, slot.picture, slot.media?.moving ?? false);
     });
@@ -394,6 +667,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   canvas.addEventListener('pointercancel', onUp);
   canvas.addEventListener('pointerleave', onLeave);
   canvas.addEventListener('wheel', onWheel, { passive: false });
+  canvas.addEventListener('contextmenu', onMenu);
   canvas.addEventListener('webglcontextlost', onLost);
   canvas.addEventListener('webglcontextrestored', onRestored);
 
@@ -406,12 +680,68 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   let quality = 1;
   let request = 0;
 
+  const outline = (now: Pose): string => {
+    const half = canvas.clientHeight / 2;
+    if (now.flat === 0) {
+      const radius = Math.tan(Math.asin(Math.min(0.999, OUTER_RADIUS / distance(form)))) * FOCAL * half;
+      return `circle(${Math.ceil(radius) + 2}px at 50% 50%)`;
+    }
+    if (now.flat < 1 || (now.roll > 0 && now.roll < 1) || now.tip > 0) return '';
+    if (now.roll === 1) {
+      // Straight lines just outside the ring, all the way round it.
+      const dots: Array<readonly [number, number]> = [];
+      for (let u = 0; u < 48; u += 1) {
+        for (let v = 0; v < 20; v += 1) {
+          const at = project(now, [0, 0, (period[0] * u) / 48, (period[1] * v) / 20], 0.1);
+          if (at !== null) dots.push([((at.x + 1) / 2) * canvas.clientWidth, ((1 - at.y) / 2) * canvas.clientHeight]);
+        }
+      }
+      const lines = Array.from({ length: 24 }, (_, index) => {
+        const angle = (index / 24) * 2 * Math.PI;
+        const [x, y] = [Math.cos(angle), Math.sin(angle)];
+        return { x, y, reach: Math.max(...dots.map((dot) => dot[0] * x + dot[1] * y)) + 8 };
+      });
+      const turn = Math.sin((2 * Math.PI) / 24);
+      return `polygon(${lines
+        .map((line, index) => {
+          const next = lines[(index + 1) % 24]!;
+          const x = (line.reach * next.y - next.reach * line.y) / turn;
+          const y = (next.reach * line.x - line.reach * next.x) / turn;
+          return `${x.toFixed(0)}px ${y.toFixed(0)}px`;
+        })
+        .join()})`;
+    }
+    const scale = (FOCAL * half) / (distance(form) - 0.08);
+    const inset = (size: number, edge: number): number => Math.max(0, Math.floor(size / 2 - edge * scale));
+    const [x, y] = now.pan;
+    const wide = wall.width / 2;
+    const high = wall.height / 2;
+    const { clientWidth: width, clientHeight: height } = canvas;
+    return `inset(${inset(height, high - y)}px ${inset(width, wide - x)}px ${inset(height, high + y)}px ${inset(width, wide + x)}px)`;
+  };
+
+  let unseen = 0;
+  /** What is in front of a person gains; what they have turned away from loses. */
+  const takeStock = (ms: number): void => {
+    const now = pose();
+    const facing = slots.map((slot, item) => {
+      const at = slot === null ? null : project(now, middles[anchors[item]!]!, 0.04);
+      if (at === null || Math.abs(at.x) > 1 || Math.abs(at.y) > 1) return 0;
+      return Math.max(0.1, 1 - Math.hypot(at.x * aspect(), at.y));
+    });
+    attention.see(facing, ms);
+    facing.forEach((shown, item) => {
+      if (slots[item] !== null) options.onSee?.(item, shown, ms);
+    });
+  };
+
   const frame = (now: number): void => {
     request = requestAnimationFrame(frame);
     const started = performance.now();
     // A tab that was hidden does not owe the minutes it was away.
     const dt = Math.min(100, Math.max(0, now - last));
     last = now;
+    if (paused) return;
     // A machine that cannot keep up gets fewer pixels rather than fewer frames.
     interval += (dt - interval) * 0.08;
     if (interval > 40 && quality > 0.4) {
@@ -420,8 +750,23 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     }
 
     hovered = pointer === null || drags.size > 0 ? -1 : itemAt(pointer.x, pointer.y);
-    if (hovered !== -1 && started - pointerMovedAt < STARE_MS) attention.attend(hovered, dt / 900);
-    if (focused !== -1 && hovered === -1) attention.attend(focused, dt / 2600);
+    if (hovered !== -1 && started - pointerMovedAt < STARE_MS) look(hovered, dt / 900);
+    if (focused !== -1 && hovered === -1 && started - lastActAt < PRESENCE_MS) look(focused, dt / 2600);
+    for (const mine of drags.values()) {
+      if (mine.moved || mine.held) continue;
+      // Holding feeds; held long enough, it goes in.
+      const item = itemAt(mine.x, mine.y);
+      if (item === -1) continue;
+      look(item, dt / 260);
+      if (started - mine.since < HOLD_MS) continue;
+      mine.held = true;
+      options.onHold?.(item);
+    }
+    unseen += dt;
+    if (unseen >= SEE_MS) {
+      if (started - lastActAt < PRESENCE_MS) takeStock(unseen);
+      unseen = 0;
+    }
     const landed = attention.advance(dt);
     if (landed !== -1) {
       face(landed);
@@ -439,19 +784,35 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         shown.center[2] + (target.center[2] - shown.center[2]) * ease,
       ]);
       shown.radius += (target.radius - shown.radius) * ease;
+      for (const axis of [0, 1] as const) shown.wall[axis] += short(target.wall[axis] - shown.wall[axis], axis) * ease;
+      shown.wall[2] += (target.wall[2] - shown.wall[2]) * ease;
     });
     for (let cell = 0; cell < progress.length; cell += 1) {
       if (progress[cell]! >= 1) continue;
       progress[cell] = Math.min(1, progress[cell]! + dt / 320);
       if (progress[cell] === 1) before[cell] = life.owner[cell]!;
     }
+    if (formLeft > 0) {
+      formLeft = Math.max(0, formLeft - dt / (MORPH_MS * Math.max(1, Math.abs(FORM[view] - formFrom))));
+      form = formLeft === 0 ? FORM[view] : mix(formFrom, FORM[view], smooth(1 - formLeft));
+    } else if (ringed() && !reduced && (options.attention?.wander ?? true) && drags.size === 0 && started - lastActAt > PRESENCE_MS) {
+      form = clamp(form + (drift * dt) / DRIFT_MS, FORM.ring, FORM.inside);
+      if (form === FORM.ring) drift = 1;
+      else if (form === FORM.inside) drift = -1;
+    }
     if (aim !== null) {
       const turn = 1 - Math.exp(-dt / 520);
-      yaw += angleDelta(yaw, aim.yaw) * turn;
-      pitch += (aim.pitch - pitch) * turn;
-    } else if (drags.size === 0 && Math.abs(spin) > 1e-5) {
-      yaw += spin;
-      spin *= Math.exp(-dt / 260);
+      const at = hand[view];
+      at[0] += (view === 'sphere' ? angleDelta(at[0], aim[0]) : short(aim[0] - at[0], 0)) * turn;
+      at[1] += short(aim[1] - at[1], 1) * turn;
+    } else if (drags.size === 0 && Math.abs(spin[0]) > 0.02) {
+      move(spin[0], spin[1]);
+      spin[0] *= Math.exp(-dt / 260);
+    }
+    if (drags.size === 0) {
+      const back = Math.exp(-dt / 90);
+      pull[0] = Math.abs(pull[0]) < 0.5 ? 0 : pull[0] * back;
+      pull[1] = Math.abs(pull[1]) < 0.5 ? 0 : pull[1] * back;
     }
 
     // Only the largest few moving pictures spend decode time.
@@ -478,16 +839,30 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       canvas.width = width;
       canvas.height = height;
     }
-    const view = camera();
+    const seen = pose();
+    // Only the board is the Chamber. Clipping the canvas to its outline also lets clicks,
+    // touches and scrolling beside it reach whatever is behind.
+    const clip = outline(seen);
+    if (clip !== clipped) {
+      clipped = clip;
+      canvas.style.clipPath = clip;
+    }
     const largest = Math.max(1, ...counts);
     renderer.draw(
-      { matrix: view.matrix, eye: view.eye, width, height, focus: hovered !== -1 ? hovered : focused !== -1 ? focused : attention.gaze() },
+      {
+        ...seen,
+        width,
+        height,
+        ground: view === 'sphere' ? 0 : view === 'wall' ? 1 : 2,
+        focus: hovered !== -1 ? hovered : focused !== -1 ? focused : attention.gaze(),
+      },
       frames.map((shown, item): TerritoryFrame => {
         const slot = slots[item]!;
         const media = slot !== null && slot.frames > 0 ? slot.media : null;
         return {
           center: shown.center,
           radius: shown.radius,
+          wall: shown.wall,
           aspect: media?.aspect ?? 1,
           heat: Math.sqrt(counts[item]! / largest),
           accent: accent(slot?.item.group ?? 0),
@@ -503,6 +878,8 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   };
   request = requestAnimationFrame(frame);
 
+  const gap = (a: number, b: number): number => distanceKey(topology(), a, b);
+
   /** `count` of these places, each as far as possible from those already chosen. */
   const spread = (places: readonly number[], count: number): number[] => {
     const chosen = places.slice(0, 1);
@@ -511,13 +888,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       let bestNearest = Infinity;
       for (const place of places) {
         if (chosen.includes(place)) continue;
-        const c = cells[homes[place]!]!.center;
-        const nearest = Math.max(
-          ...chosen.map((other) => {
-            const o = cells[homes[other]!]!.center;
-            return c[0] * o[0] + c[1] * o[1] + c[2] * o[2];
-          })
-        );
+        const nearest = Math.max(...chosen.map((other) => -gap(homes[place]!, homes[other]!)));
         if (nearest < bestNearest) {
           bestNearest = nearest;
           best = place;
@@ -538,11 +909,8 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
 
   const api: Chamber = {
     admit: (items, near = -1) => {
-      const origin = cells[homes[near === -1 ? 0 : near]!]!.center;
-      const closeness = (index: number): number => {
-        const c = cells[homes[index]!]!.center;
-        return c[0] * origin[0] + c[1] * origin[1] + c[2] * origin[2];
-      };
+      const origin = homes[near === -1 ? 0 : near]!;
+      const closeness = (index: number): number => -gap(homes[index]!, origin);
       const shares = attention.shares();
       const all = homes.map((_, index) => index);
       const vacant = all.filter((index) => slots[index] === null).sort((a, b) => closeness(b) - closeness(a));
@@ -560,9 +928,8 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         attention.enter(index, (item.salience ?? 1) / peak);
         become(seed(life, index, homes[index]!));
         fillSlot(index, item);
-        const center = [...cells[homes[index]!]!.center] as Vec3;
-        Object.assign(targets[index]!, { center, radius: 0.05 });
-        Object.assign(frames[index]!, { center: [...center] as Vec3, radius: 0.05 });
+        targets[index] = groundAt(homes[index]!);
+        frames[index] = groundAt(homes[index]!);
       });
       measure();
       // Nobody should have to watch it grow who asked for no motion.
@@ -573,20 +940,61 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       occupied().forEach(empty);
       measure();
     },
-    attend: (item, amount = 1) => attention.attend(item, amount),
+    attend: (item, amount = 1) => look(item, amount),
     focus: (item) => {
       if (item < 0) {
         setFocus(-1);
         return;
       }
       if (slots[item] === undefined || slots[item] === null) return;
-      attention.attend(item, 3);
+      lastActAt = performance.now();
+      look(item, 3);
       face(item);
       setFocus(item);
     },
+    show: (next) => {
+      if (next === view && (form === FORM[next] || formLeft > 0)) return;
+      const subject = focused !== -1 ? focused : attention.gaze();
+      const ground = topology();
+      view = next;
+      zoom = 1;
+      spin = [0, 0];
+      aim = null;
+      lastActAt = performance.now();
+      if (topology() !== ground) {
+        become(resettle(topology(), life));
+        measure();
+      }
+      formFrom = form;
+      formLeft = reduced ? 0 : 1;
+      if (reduced) form = FORM[view];
+      if (next === 'wall') hand.wall = [0, 0];
+      if (subject !== -1 && slots[subject] !== null) {
+        // The sphere turns while it is still rolling up; the others can glide over.
+        if (next === 'sphere') hand.sphere = facing('sphere', subject);
+        else face(subject);
+      }
+      if (reduced) for (let index = 0; index < 60; index += 1) generation();
+      attention.wake();
+    },
+    zoomBy: (factor) => {
+      setZoom(zoom * factor);
+      attention.wake();
+    },
+    home: () => {
+      zoom = 1;
+      spin = [0, 0];
+      aim = view === 'sphere' ? [hand.sphere[0], 0.18] : [0, 0];
+      attention.wake();
+    },
+    pause: (next) => {
+      paused = next;
+      pointer = null;
+      drags.clear();
+    },
     report: () => {
       const shares = attention.shares();
-      const view = camera();
+      const now = pose();
       return {
         generation: life.generation,
         cells: cells.length,
@@ -594,14 +1002,15 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         ...tally,
         focus: focused,
         frameMs,
+        view,
+        moving: formLeft > 0,
         items: occupied().map((index) => {
           const slot = slots[index]!;
-          const c = targets[index]!.center;
-          const m = view.matrix;
-          const w = m[3]! * c[0] + m[7]! * c[1] + m[11]! * c[2] + m[15]!;
-          const x = (m[0]! * c[0] + m[4]! * c[1] + m[8]! * c[2]) / w;
-          const y = (m[1]! * c[0] + m[5]! * c[1] + m[9]! * c[2]) / w;
-          const front = c[0] * view.eye[0] + c[1] * view.eye[1] + c[2] * view.eye[2] > 1;
+          const spot = project(now, middles[anchors[index]!]!, 0.04);
+          // One side of a ring can hide another.
+          const hidden =
+            spot !== null && ringed() && itemAt(((spot.x + 1) / 2) * canvas.clientWidth, ((1 - spot.y) / 2) * canvas.clientHeight) !== index;
+          const at = hidden ? null : spot;
           return {
             slot: index,
             id: slot.item.id,
@@ -610,7 +1019,10 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
             cells: counts[index]!,
             share: shares[index]!,
             frames: slot.frames,
-            at: front ? [((x + 1) / 2) * canvas.clientWidth, ((1 - y) / 2) * canvas.clientHeight] : null,
+            at:
+              at === null || Math.abs(at.x) > 1 || Math.abs(at.y) > 1
+                ? null
+                : [((at.x + 1) / 2) * canvas.clientWidth, ((1 - at.y) / 2) * canvas.clientHeight],
           };
         }),
       };
@@ -623,6 +1035,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       canvas.removeEventListener('pointercancel', onUp);
       canvas.removeEventListener('pointerleave', onLeave);
       canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('contextmenu', onMenu);
       canvas.removeEventListener('webglcontextlost', onLost);
       canvas.removeEventListener('webglcontextrestored', onRestored);
       occupied().forEach((index) => {
@@ -630,6 +1043,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         slots[index] = null;
       });
       renderer.dispose();
+      canvas.style.clipPath = '';
     },
   };
   return api;
