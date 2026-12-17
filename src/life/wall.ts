@@ -37,17 +37,35 @@ export interface Wall {
   readonly spare: readonly number[];
   readonly width: number;
   readonly height: number;
+  /** Cells along the long way (wall x / ring longitude) and across it. */
+  readonly columns: number;
+  readonly rows: number;
   /** Centre to corner. */
   readonly cellRadius: number;
 }
 
 const turn = (angle: number): number => Math.atan2(Math.sin(angle), Math.cos(angle));
 
-export function buildWall(cells: readonly GeoHexCell[]): Wall {
+export function buildWall(cells: readonly GeoHexCell[], mode: 'wall' | 'knot' = 'wall'): Wall {
   const count = cells.length;
   let rows = 2;
-  const misfit = (tall: number): number => Math.abs(Math.log(((count - 2) / tall / tall) * (2 / Math.sqrt(3)) / WALL_ASPECT));
-  for (let tall = 2; tall <= (count - 2) / 4; tall += 2) if ((count - 2) % tall === 0 && misfit(tall) < misfit(rows)) rows = tall;
+  if (mode === 'knot') {
+    // A knot sleeve wants a chart much longer along the knot than around the
+    // tube. Choose the even factor of the ring cells nearest the board's
+    // frequency whose columns/rows aspect is at least 7 — enough for a
+    // standard T(2,3) tube to close without overlapping itself. The two
+    // spare cells still sit out.
+    const ringCount = count - 2;
+    const frequency = Math.round(Math.sqrt(ringCount / 10));
+    const candidates: number[] = [];
+    for (let tall = 2; tall <= ringCount / 4; tall += 2) if (ringCount % tall === 0) candidates.push(tall);
+    const roomy = candidates.filter((tall) => ringCount / tall / tall >= 7);
+    const pool = roomy.length > 0 ? roomy : candidates;
+    rows = pool.reduce((best, tall) => (Math.abs(tall - frequency) < Math.abs(best - frequency) ? tall : best), pool[0] ?? 2);
+  } else {
+    const misfit = (tall: number): number => Math.abs(Math.log(((count - 2) / tall / tall) * (2 / Math.sqrt(3)) / WALL_ASPECT));
+    for (let tall = 2; tall <= (count - 2) / 4; tall += 2) if ((count - 2) % tall === 0 && misfit(tall) < misfit(rows)) rows = tall;
+  }
   const columns = (count - 2) / rows;
   const radius = WALL_HEIGHT / (1.5 * rows + 0.5);
   const step = Math.sqrt(3) * radius;
@@ -152,6 +170,8 @@ export function buildWall(cells: readonly GeoHexCell[]): Wall {
     across,
     width: (columns + 1.5) * step,
     height: WALL_HEIGHT,
+    columns,
+    rows,
     cellRadius: radius,
   };
 }

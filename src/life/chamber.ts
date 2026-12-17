@@ -42,17 +42,17 @@ import {
   type MediaArm,
   type TritonDecoders,
 } from './media';
-import { FIELD_OF_VIEW, FOCAL, RING_SWELL, lookFrom, place, project, turnTo, type Pose, type SheetPoint, type Vec3 } from './pose';
+import { FIELD_OF_VIEW, FOCAL, KNOT, RING_SWELL, knotTubeRadius, lookFrom, place, project, turnTo, type Pose, type SheetPoint, type Vec3 } from './pose';
 import { BoardRenderer, MAX_ITEMS, type BoardSheet, type TerritoryFrame } from './renderer';
-import { buildWall } from './wall';
+import { buildWall, type Wall } from './wall';
 
 /**
  * The same cells as a ball, as a flat wall, as that wall rolled up into a ring (a torus), or that
  * ring turned through the fourth dimension until the viewer is inside its tube.
  */
-export type ChamberView = 'sphere' | 'wall' | 'ring' | 'inside';
+export type ChamberView = 'sphere' | 'wall' | 'ring' | 'inside' | 'knot';
 /** In the order one turns into the next; a change passes through what lies between. */
-const FORM = { sphere: 0, wall: 1, ring: 2, inside: 3 } as const;
+const FORM = { sphere: 0, wall: 1, ring: 2, inside: 3, knot: 2 } as const;
 /** How far the ring leans towards the viewer, radians. */
 const RING_TILT = 0.82;
 /** Left alone, the ring goes slowly in and out; one way takes this long. */
@@ -184,20 +184,31 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     neighbors: cells.map((cell) => cell.neighbors),
     centers: cells.map((cell) => cell.center),
   };
-  const wall = buildWall(cells);
-  const middles = cells.map((cell, index): SheetPoint => {
+  const normalWall = buildWall(cells);
+  const knotWall = buildWall(cells, 'knot');
+  const middlesOf = (w: Wall): SheetPoint[] => cells.map((cell, index): SheetPoint => {
     const [x, y, z] = cell.center;
-    const flat = wall.topology.centers[index]!;
+    const flat = w.topology.centers[index]!;
     return [Math.atan2(x, z), Math.asin(clamp(y, -1, 1)), flat[0], flat[1]];
   });
-  const sheet: BoardSheet = { wall, across: wall.sphereAcross, middles };
+  const normalMiddles = middlesOf(normalWall);
+  const knotMiddles = middlesOf(knotWall);
   // Whose neighbours count follows the view.
   let view: ChamberView = options.view ?? 'sphere';
-  const topology = (): LifeTopology => (view === 'sphere' ? round : view === 'wall' ? wall.topology : wall.ring);
-  const { period } = wall.ring;
-  const ringSize = [period[1] / (2 * Math.PI), period[0] / (2 * Math.PI)] as const;
-  const inFour = [ringSize[0] / Math.hypot(...ringSize), ringSize[1] / Math.hypot(...ringSize)] as const;
-  const ringGrow = ((ringSize[1] * RING_SWELL + ringSize[0]) * (1 - inFour[0])) / inFour[1];
+  let wall = view === 'knot' ? knotWall : normalWall;
+  let middles = view === 'knot' ? knotMiddles : normalMiddles;
+  let sheet: BoardSheet = { wall, across: wall.sphereAcross, middles };
+  const knotTube = knotTubeRadius(knotWall.columns, knotWall.rows);
+  const topology = (): LifeTopology => {
+    if (view === 'sphere') return round;
+    if (view === 'wall') return normalWall.topology;
+    if (view === 'knot') return knotWall.ring;
+    return normalWall.ring;
+  };
+  let period = wall.ring.period;
+  let ringSize: readonly [number, number] = [period[1] / (2 * Math.PI), period[0] / (2 * Math.PI)];
+  let inFour: readonly [number, number] = [ringSize[0] / Math.hypot(...ringSize), ringSize[1] / Math.hypot(...ringSize)];
+  let ringGrow = ((ringSize[1] * RING_SWELL + ringSize[0]) * (1 - inFour[0])) / inFour[1];
   /** The short way along an axis of the sheet, where its edges meet. */
   const ringed = (): boolean => FORM[view] >= FORM.ring;
   const short = (gap: number, axis: 0 | 1): number => (ringed() ? wrapped(gap, period[axis]) : gap);
@@ -212,8 +223,9 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   // Every place is chosen once; an empty one is a nucleus nobody holds.
   const homes = placeNuclei(round, new Array<number>(capacity).fill(0));
   // ...and has to have neighbours in every view.
+  const spare = new Set([...normalWall.spare, ...knotWall.spare]);
   homes.forEach((home, index) => {
-    if (wall.spare.includes(home)) homes[index] = cells[home]!.neighbors.find((cell) => !homes.includes(cell) && !wall.spare.includes(cell))!;
+    if (spare.has(home)) homes[index] = cells[home]!.neighbors.find((cell) => !homes.includes(cell) && !spare.has(cell))!;
   });
   let life: LifeState = { ...createLife(cells.length, []), nucleus: homes.map(() => EMPTY) };
   const before = Int32Array.from(life.owner);
@@ -255,6 +267,28 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         slot.refusal = error instanceof Error ? error.message : String(error);
       }
     );
+  };
+
+  /**
+   * The knot is a different sheet, not only a different pose: its chart is a
+   * long strip that wraps a hose around the knot curve, so its hex corners and
+   * period differ from the wall's. Swap the geometry (and the renderer that
+   * uploaded the slot textures) when a view crosses that boundary.
+   */
+  const useShape = (next: ChamberView): void => {
+    const knot = next === 'knot';
+    wall = knot ? knotWall : normalWall;
+    middles = knot ? knotMiddles : normalMiddles;
+    sheet = { wall, across: wall.sphereAcross, middles };
+    period = wall.ring.period;
+    ringSize = [period[1] / (2 * Math.PI), period[0] / (2 * Math.PI)] as const;
+    inFour = [ringSize[0] / Math.hypot(...ringSize), ringSize[1] / Math.hypot(...ringSize)] as const;
+    ringGrow = ((ringSize[1] * RING_SWELL + ringSize[0]) * (1 - inFour[0])) / inFour[1];
+    renderer.dispose();
+    renderer = new BoardRenderer(canvas, sheet, capacity);
+    slots.forEach((slot, item) => {
+      if (slot !== null) renderer.upload(item, slot.picture, slot.media?.moving ?? false);
+    });
   };
 
   // ---- territories -------------------------------------------------------------------
@@ -351,7 +385,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
 
   /** What the hand has done in each view: sphere yaw and pitch, wall pan, ring turn and roll. */
   const rolledBy: [number, number] = [0, 0];
-  const hand: Record<ChamberView, [number, number]> = { sphere: [0, 0.18], wall: [0, 0], ring: rolledBy, inside: rolledBy };
+  const hand: Record<ChamberView, [number, number]> = { sphere: [0, 0.18], wall: [0, 0], ring: rolledBy, inside: rolledBy, knot: rolledBy };
   let zoom = 1;
   let spin: [number, number] = [0, 0];
   let aim: [number, number] | null = null;
@@ -384,18 +418,20 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     // Fit the sphere (radius ~1.1 with raised cells) in the shorter direction.
     const half = Math.min(FIELD_OF_VIEW / 2, Math.atan(Math.tan(FIELD_OF_VIEW / 2) * aspect()));
     const ball = 1.09 / Math.sin(half);
+    // The knot's own reach: the trefoil curve plus the hose around it.
+    const hose = view === 'knot' ? (KNOT.major + KNOT.minor + knotTube) * 1.06 / Math.sin(half) + 0.4 : ringDistance();
     // The wall fills the height; a narrow window sees part of it and moves across. Halfway,
     // the sheet needs a little more room than either.
     const bent = 1.32 * FOCAL + 0.4;
     const flat = (wall.height / 2) * 1.04 * FOCAL;
-    const at = form < 0.5 ? mix(ball, bent, form * 2) : form < 1 ? mix(bent, flat, form * 2 - 1) : mix(flat, ringDistance(), Math.min(1, form - 1));
+    const at = form < 0.5 ? mix(ball, bent, form * 2) : form < 1 ? mix(bent, flat, form * 2 - 1) : mix(flat, hose, Math.min(1, form - 1));
     return at / zoom;
   };
   /** How far the hand can go in this view. */
   const reachOf = (which: ChamberView): [number, number] => {
     if (which === 'sphere') return [Infinity, 1.35];
     // A ring has no edges.
-    if (which === 'ring' || which === 'inside') return [Infinity, Infinity];
+    if (which === 'ring' || which === 'inside' || which === 'knot') return [Infinity, Infinity];
     const high = ((wall.height / 2) * 1.04) / zoom;
     return [Math.max(0, wall.width / 2 - high * aspect() * 0.97), Math.max(0, wall.height / 2 - high * 0.97)];
   };
@@ -423,6 +459,8 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       span: [wall.width / (2 * Math.PI), wall.height / Math.PI],
       matrix,
       eye,
+      knot: view === 'knot' && now >= FORM.knot - 0.001 ? 1 : 0,
+      knotTube,
       turn: turnTo(yaw * ball, hand.sphere[1] * ball + RING_TILT * smooth(roll)),
       // A pull past the edge gives a little, so it can be felt before it is let go.
       pan: [
@@ -461,7 +499,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   const facing = (which: ChamberView, item: number): [number, number] => {
     const { center, wall: flat } = targets[item]!;
     if (which === 'sphere') return [Math.atan2(center[0], center[2]), clamp(Math.asin(center[1]), -1.1, 1.1)];
-    if (which === 'ring' || which === 'inside') {
+    if (which === 'ring' || which === 'inside' || which === 'knot') {
       const front = ringFront(formLeft > 0 ? FORM[which] : form);
       return [flat[0] - front[0], flat[1] - front[1]];
     }
@@ -964,6 +1002,9 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       if (next === view && (form === FORM[next] || formLeft > 0)) return;
       const subject = focused !== -1 ? focused : attention.gaze();
       const ground = topology();
+      const enteringKnot = next === 'knot';
+      const leavingKnot = view === 'knot';
+      if (enteringKnot !== leavingKnot) useShape(next);
       view = next;
       zoom = 1;
       spin = [0, 0];
@@ -973,9 +1014,17 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         become(resettle(topology(), life));
         measure();
       }
-      formFrom = form;
-      formLeft = reduced ? 0 : 1;
-      if (reduced) form = FORM[view];
+      if (enteringKnot) {
+        // The knot is another sheet, so it arrives whole rather than unrolling
+        // through the wall; leaving it uses the ordinary ring-to-shape morph.
+        form = FORM.knot;
+        formFrom = form;
+        formLeft = 0;
+      } else {
+        formFrom = form;
+        formLeft = reduced ? 0 : 1;
+        if (reduced) form = FORM[view];
+      }
       if (next === 'wall') hand.wall = [0, 0];
       if (subject !== -1 && slots[subject] !== null) {
         // The sphere turns while it is still rolling up; the others can glide over.

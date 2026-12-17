@@ -39,6 +39,10 @@ export interface Pose {
   readonly ring: readonly [number, number];
   /** The sphere's own rotation, or the ring's tilt, column-major 3x3. */
   readonly turn: Float32Array;
+  /** 1 when the wall chart is the knot tube (x along the rope, y around it), else 0. */
+  readonly knot: number;
+  /** Radius of the rope around the knot curve, in world units. */
+  readonly knotTube: number;
   /** Column-major 4x4 view-projection. */
   readonly matrix: Float32Array;
   readonly eye: Vec3;
@@ -51,6 +55,30 @@ export const FOCAL = 1 / Math.tan(FIELD_OF_VIEW / 2);
 export const RING_SWELL = 1.2;
 /** Its near side looms, so it is held up by this much to look centred. */
 export const RING_RAISE = 0.13;
+/** The knot the knot view embeds: a trefoil T(2,3) on a torus, in world units. */
+export const KNOT = { p: 2, q: 3, major: 1.6, minor: 0.55 } as const;
+/** Arc length of that knot curve; sampled once. */
+export const KNOT_LENGTH = (() => {
+  const steps = 4096;
+  let length = 0;
+  let previous: Vec3 | null = null;
+  for (let index = 0; index < steps; index += 1) {
+    const t = (index / steps) * 2 * Math.PI;
+    const cq = Math.cos(KNOT.q * t);
+    const at: Vec3 = [
+      (KNOT.major + KNOT.minor * cq) * Math.cos(KNOT.p * t),
+      (KNOT.major + KNOT.minor * cq) * Math.sin(KNOT.p * t),
+      KNOT.minor * Math.sin(KNOT.q * t),
+    ];
+    if (previous !== null) length += Math.hypot(at[0] - previous[0], at[1] - previous[1], at[2] - previous[2]);
+    previous = at;
+  }
+  return length;
+})();
+/** The rope radius that keeps the hexagons regular on a columns x rows chart. */
+export function knotTubeRadius(columns: number, rows: number): number {
+  return columns > 0 ? (KNOT_LENGTH * rows) / (2 * Math.PI * columns) : 0;
+}
 /** Nothing is drawn this near the pole: it is at the horizon, and one cell there would fill the sky. */
 export const HORIZON = 0.02;
 
@@ -100,6 +128,8 @@ uniform float u_roll;
 uniform vec2 u_ring;
 uniform float u_tip;
 uniform float u_grow;
+uniform float u_knot;
+uniform float u_knotTube;
 // size: how much larger than its sheet the board is here. open: 0 at the pole, where it is infinite.
 void place(vec4 p, out vec3 at, out vec3 normal, out float size, out float open) {
   size = 1.0;
@@ -107,6 +137,33 @@ void place(vec4 p, out vec3 at, out vec3 normal, out float size, out float open)
   vec2 wall = p.zw - u_pan;
   float k = 1.0 - u_flat;
   if (k < 0.002) {
+    if (u_knot > 0.5) {
+      // The knot is the surface: the wall chart is the tube around a torus
+      // knot (x along the rope, y around it). Over and under are depth.
+      float P = ${KNOT.p.toFixed(3)};
+      float Q = ${KNOT.q.toFixed(3)};
+      float R = ${KNOT.major.toFixed(3)};
+      float r = ${KNOT.minor.toFixed(3)};
+      float t = 6.283185307179586 * wall.x / u_period.x;
+      float cq = cos(Q * t);
+      float sq = sin(Q * t);
+      float cp = cos(P * t);
+      float sp = sin(P * t);
+      vec3 C = vec3((R + r * cq) * cp, (R + r * cq) * sp, r * sq);
+      vec3 T = normalize(vec3(
+        -(R + r * cq) * P * sp - r * Q * sq * cp,
+         (R + r * cq) * P * cp - r * Q * sq * sp,
+         r * Q * cq));
+      float radial = length(C.xy);
+      vec3 n = normalize(vec3(C.x * (radial - R), C.y * (radial - R), C.z * radial));
+      vec3 b = normalize(cross(T, n));
+      float a = 6.283185307179586 * wall.y / u_period.y;
+      at = C + u_knotTube * (cos(a) * n + sin(a) * b);
+      normal = cos(a) * n + sin(a) * b;
+      at = u_turn * at;
+      normal = u_turn * normal;
+      return;
+    }
     float tube = smoothstep(0.0, 0.6, u_roll);
     float bend = smoothstep(0.35, 1.0, u_roll);
     at = vec3(wall, 0.0);
@@ -190,6 +247,7 @@ function projected(pose: Pose, x: number, y: number): Placed {
 }
 
 function rolled(pose: Pose, x: number, y: number): Placed {
+  if (pose.knot > 0.5) return knotted(pose, x, y);
   const tube = smoothstep(0, 0.6, pose.roll);
   const bend = smoothstep(0.35, 1, pose.roll);
   if (tube < 0.002) return { at: [x, y, 0], normal: [0, 0, 1], size: 1, open: 1 };
@@ -222,6 +280,47 @@ function rolled(pose: Pose, x: number, y: number): Placed {
   }
   const held = turned(pose.turn, at);
   return { at: [held[0], held[1] + RING_RAISE * bend * Math.cos(pose.tip) ** 2, held[2]], normal: turned(pose.turn, normal), size, open };
+}
+
+/** The tube around the torus knot: x along the rope, y around it. */
+function knotted(pose: Pose, x: number, y: number): Placed {
+  const px = 2 * Math.PI * pose.ring[1];
+  const py = 2 * Math.PI * pose.ring[0];
+  const t = (2 * Math.PI * x) / px;
+  const { p, q, major: R, minor: r } = KNOT;
+  const cq = Math.cos(q * t);
+  const sq = Math.sin(q * t);
+  const cp = Math.cos(p * t);
+  const sp = Math.sin(p * t);
+  const C: Vec3 = [(R + r * cq) * cp, (R + r * cq) * sp, r * sq];
+  const tangent: Vec3 = [
+    -(R + r * cq) * p * sp - r * q * sq * cp,
+    (R + r * cq) * p * cp - r * q * sq * sp,
+    r * q * cq,
+  ];
+  const length = Math.hypot(...tangent) || 1;
+  const T: Vec3 = [tangent[0] / length, tangent[1] / length, tangent[2] / length];
+  const radial = Math.hypot(C[0], C[1]);
+  const n: Vec3 = [C[0] * (radial - R), C[1] * (radial - R), C[2] * radial];
+  const nl = Math.hypot(...n) || 1;
+  n[0] /= nl; n[1] /= nl; n[2] /= nl;
+  const b: Vec3 = [
+    (T[1] * n[2] - T[2] * n[1]) || 0,
+    (T[2] * n[0] - T[0] * n[2]) || 0,
+    (T[0] * n[1] - T[1] * n[0]) || 0,
+  ];
+  const bl = Math.hypot(...b) || 1;
+  b[0] /= bl; b[1] /= bl; b[2] /= bl;
+  const a = (2 * Math.PI * y) / py;
+  const ca = Math.cos(a);
+  const sa = Math.sin(a);
+  const at: Vec3 = [
+    C[0] + pose.knotTube * (ca * n[0] + sa * b[0]),
+    C[1] + pose.knotTube * (ca * n[1] + sa * b[1]),
+    C[2] + pose.knotTube * (ca * n[2] + sa * b[2]),
+  ];
+  const normal: Vec3 = [ca * n[0] + sa * b[0], ca * n[1] + sa * b[1], ca * n[2] + sa * b[2]];
+  return { at: turned(pose.turn, at), normal: turned(pose.turn, normal), size: 1, open: 1 };
 }
 
 /** Where the centre of a cell is. */

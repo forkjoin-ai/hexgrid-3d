@@ -416,6 +416,8 @@ export class BoardRenderer {
     gl.uniform3f(this.uniform('u_eye'), ...view.eye);
     gl.uniform1i(this.uniform('u_focus'), view.focus);
     gl.uniform1i(this.uniform('u_ground'), view.ground);
+    gl.uniform1f(this.uniform('u_knot'), view.knot);
+    gl.uniform1f(this.uniform('u_knotTube'), view.knotTube);
     gl.uniform1f(this.uniform('u_roll'), view.roll);
     gl.uniform2f(this.uniform('u_ring'), ...view.ring);
     gl.uniform1f(this.uniform('u_tip'), view.tip);

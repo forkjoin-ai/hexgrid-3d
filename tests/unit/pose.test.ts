@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { lookFrom, place, project, turnTo, type Pose, type SheetPoint } from '../../src/life/pose';
 
 const base: Pose = {
-  flat: 0, skin: 0, pan: [0, 0], span: [0.6, 0.67], roll: 0, ring: [0.33, 0.54], tip: 0, grow: 0.55, turn: turnTo(0, 0), ...lookFrom(0, 0, 4, 1.6),
+  flat: 0, skin: 0, pan: [0, 0], span: [0.6, 0.67], roll: 0, ring: [0.33, 0.54], tip: 0, grow: 0.55, knot: 0, knotTube: 0, turn: turnTo(0, 0), ...lookFrom(0, 0, 4, 1.6),
 };
 const point: SheetPoint = [2.1, -0.4, 1.1, -0.2];
 const close = (a: readonly number[], b: readonly number[], digits = 4): void =>
