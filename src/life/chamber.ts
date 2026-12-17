@@ -120,7 +120,16 @@ export interface ChamberReport {
   /** True while the board is changing shape. */
   readonly moving: boolean;
   /** The live torus knot and its auto-fitted rope radius. */
-  readonly knot: { readonly p: number; readonly q: number; readonly major: number; readonly minor: number; readonly tube: number; readonly blend: number };
+  readonly knot: {
+    readonly p: number;
+    readonly q: number;
+    readonly major: number;
+    readonly minor: number;
+    readonly tube: number;
+    readonly blend: number;
+    readonly yaw: number;
+    readonly pitch: number;
+  };
 }
 
 export interface Chamber {
@@ -1175,6 +1184,8 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
           minor: sleeveTo.spec.minor,
           tube: knotTube,
           blend: smooth(sleeveBlend),
+          yaw: hand.knot[0],
+          pitch: hand.knot[1],
         },
         items: occupied().map((index) => {
           const slot = slots[index]!;
