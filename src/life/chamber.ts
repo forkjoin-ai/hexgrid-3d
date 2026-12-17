@@ -42,7 +42,7 @@ import {
   type MediaArm,
   type TritonDecoders,
 } from './media';
-import { FIELD_OF_VIEW, FOCAL, KNOT, RING_SWELL, knotMetrics, knotPlace, knotTubeRadius, lookFrom, place, project, projectAt, turnTo, type KnotSpec, type Pose, type SheetPoint, type Vec3 } from './pose';
+import { FIELD_OF_VIEW, FOCAL, KNOT, RING_SWELL, knotMetrics, knotPlace, knotTubeRadius, lookFrom, place, project, projectAt, turnTo, type KnotMetrics, type KnotSpec, type Pose, type SheetPoint, type Vec3 } from './pose';
 import { BoardRenderer, MAX_ITEMS, type BoardSheet, type TerritoryFrame } from './renderer';
 import { buildWall, type Wall } from './wall';
 
@@ -120,7 +120,7 @@ export interface ChamberReport {
   /** True while the board is changing shape. */
   readonly moving: boolean;
   /** The live torus knot and its auto-fitted rope radius. */
-  readonly knot: { readonly p: number; readonly q: number; readonly major: number; readonly minor: number; readonly tube: number };
+  readonly knot: { readonly p: number; readonly q: number; readonly major: number; readonly minor: number; readonly tube: number; readonly blend: number };
 }
 
 export interface Chamber {
@@ -204,9 +204,21 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   const wall = normalWall;
   const middles = normalMiddles;
   const sheet: BoardSheet = { wall, across: wall.sphereAcross, middles, knot: knotWall };
-  let knotSpec: KnotSpec = { ...KNOT, ...(options.knot ?? {}) };
-  let knotMeas = knotMetrics(knotSpec);
-  let knotTube = knotTubeRadius(knotWall.columns, knotWall.rows, knotMeas);
+  interface KnotCurve {
+    readonly spec: KnotSpec;
+    readonly metrics: KnotMetrics;
+    readonly tube: number;
+  }
+  const sleeveCurve = (spec: KnotSpec): KnotCurve => {
+    const metrics = knotMetrics(spec);
+    return { spec, metrics, tube: knotTubeRadius(knotWall.columns, knotWall.rows, metrics) };
+  };
+  let sleeveFrom: KnotCurve = sleeveCurve({ ...KNOT, ...(options.knot ?? {}) });
+  let sleeveTo: KnotCurve = sleeveFrom;
+  let sleeveBlend = 0;
+  let sleevePending: Partial<KnotSpec> | null = null;
+  let knotTube = sleeveFrom.tube;
+  const KNOT_TYPE_MS = 1200;
   const knotPeriod = knotWall.ring.period;
   const topology = (): LifeTopology => {
     if (view === 'sphere') return round;
@@ -428,7 +440,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     const half = Math.min(FIELD_OF_VIEW / 2, Math.atan(Math.tan(FIELD_OF_VIEW / 2) * aspect()));
     const ball = 1.09 / Math.sin(half);
     // The knot's own reach: the trefoil curve plus the hose around it.
-    const hose = (knotSpec.major + knotSpec.minor + knotTube) * 1.06 / Math.sin(half) + 0.4;
+    const hose = (sleeveTo.spec.major + sleeveTo.spec.minor + knotTube) * 1.06 / Math.sin(half) + 0.4;
     // The wall fills the height; a narrow window sees part of it and moves across. Halfway,
     // the sheet needs a little more room than either.
     const bent = 1.32 * FOCAL + 0.4;
@@ -470,11 +482,17 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       eye,
       knot: knotMorph,
       knotTube,
-      knotP: knotSpec.p,
-      knotQ: knotSpec.q,
-      knotMajor: knotSpec.major,
-      knotMinor: knotSpec.minor,
-      knotLut: knotMeas.lut,
+      knotP: sleeveFrom.spec.p,
+      knotQ: sleeveFrom.spec.q,
+      knotMajor: sleeveFrom.spec.major,
+      knotMinor: sleeveFrom.spec.minor,
+      knotLut: sleeveFrom.metrics.lut,
+      knotToP: sleeveTo.spec.p,
+      knotToQ: sleeveTo.spec.q,
+      knotToMajor: sleeveTo.spec.major,
+      knotToMinor: sleeveTo.spec.minor,
+      knotToLut: sleeveTo.metrics.lut,
+      knotBlend: smooth(sleeveBlend),
       knotPeriod,
       knotTurn: turnTo(hand.knot[0], hand.knot[1]),
       turn: turnTo(yaw * ball, hand.sphere[1] * ball + RING_TILT * smooth(roll)),
@@ -883,6 +901,31 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       if (form === FORM.ring) drift = 1;
       else if (form === FORM.inside) drift = -1;
     }
+    if (sleeveBlend > 0) {
+      sleeveBlend = Math.min(1, sleeveBlend + dt / KNOT_TYPE_MS);
+      if (sleeveBlend >= 1) {
+        sleeveFrom = sleeveTo;
+        sleeveBlend = 0;
+        if (sleevePending !== null) {
+          const pending = sleevePending;
+          sleevePending = null;
+          const merged = { ...sleeveTo.spec, ...pending };
+          if ([merged.p, merged.q, merged.major, merged.minor].every((value) => Number.isFinite(value) && value > 0)) {
+            const target = sleeveCurve(merged);
+            if (
+              target.spec.p !== sleeveFrom.spec.p ||
+              target.spec.q !== sleeveFrom.spec.q ||
+              target.spec.major !== sleeveFrom.spec.major ||
+              target.spec.minor !== sleeveFrom.spec.minor
+            ) {
+              sleeveTo = target;
+              sleeveBlend = 1e-4;
+            }
+          }
+        }
+      }
+    }
+    knotTube = mix(sleeveFrom.tube, sleeveTo.tube, smooth(sleeveBlend));
     if (aim !== null) {
       const turn = 1 - Math.exp(-dt / 520);
       const at = hand[view];
@@ -1070,11 +1113,23 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       attention.wake();
     },
     setKnot: (next) => {
-      const merged = { ...knotSpec, ...next };
+      const merged = { ...sleeveTo.spec, ...next };
       if (![merged.p, merged.q, merged.major, merged.minor].every((value) => Number.isFinite(value) && value > 0)) return;
-      knotSpec = merged;
-      knotMeas = knotMetrics(knotSpec);
-      knotTube = knotTubeRadius(knotWall.columns, knotWall.rows, knotMeas);
+      if (sleeveBlend > 0) {
+        sleevePending = { ...(sleevePending ?? {}), ...next };
+        return;
+      }
+      const target = sleeveCurve(merged);
+      if (
+        target.spec.p === sleeveFrom.spec.p &&
+        target.spec.q === sleeveFrom.spec.q &&
+        target.spec.major === sleeveFrom.spec.major &&
+        target.spec.minor === sleeveFrom.spec.minor
+      ) {
+        return;
+      }
+      sleeveTo = target;
+      sleeveBlend = 1e-4;
       attention.wake();
     },
     finish: (next) => {
@@ -1112,8 +1167,15 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         focus: focused,
         frameMs,
         view,
-        moving: formLeft > 0,
-        knot: { p: knotSpec.p, q: knotSpec.q, major: knotSpec.major, minor: knotSpec.minor, tube: knotTube },
+        moving: formLeft > 0 || sleeveBlend > 0,
+        knot: {
+          p: sleeveTo.spec.p,
+          q: sleeveTo.spec.q,
+          major: sleeveTo.spec.major,
+          minor: sleeveTo.spec.minor,
+          tube: knotTube,
+          blend: smooth(sleeveBlend),
+        },
         items: occupied().map((index) => {
           const slot = slots[index]!;
           const spot = projectAt(now, middles[anchors[index]!]!, knotMiddles[anchors[index]!]!, 0.04);

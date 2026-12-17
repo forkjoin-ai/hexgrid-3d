@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'bun:test';
-import { KNOT, knotMetrics, knotPlace, knotTubeRadius, lookFrom, place, placeBoth, project, turnTo, type Pose, type SheetPoint } from '../../src/life/pose';
+import { KNOT, KNOT_LADDER, knotMetrics, knotPlace, knotTubeRadius, lookFrom, place, placeBoth, project, turnTo, type Pose, type SheetPoint } from '../../src/life/pose';
 
 const knotMeasured = knotMetrics(KNOT);
 const base: Pose = {
-  flat: 0, skin: 0, pan: [0, 0], span: [0.6, 0.67], roll: 0, ring: [0.33, 0.54], tip: 0, grow: 0.55, knot: 0, knotTube: 0, knotP: KNOT.p, knotQ: KNOT.q, knotMajor: KNOT.major, knotMinor: KNOT.minor, knotLut: knotMeasured.lut, knotPeriod: [6, 6], knotTurn: turnTo(0, 0), turn: turnTo(0, 0), ...lookFrom(0, 0, 4, 1.6),
+  flat: 0, skin: 0, pan: [0, 0], span: [0.6, 0.67], roll: 0, ring: [0.33, 0.54], tip: 0, grow: 0.55, knot: 0, knotTube: 0, knotP: KNOT.p, knotQ: KNOT.q, knotMajor: KNOT.major, knotMinor: KNOT.minor, knotLut: knotMeasured.lut, knotToP: KNOT.p, knotToQ: KNOT.q, knotToMajor: KNOT.major, knotToMinor: KNOT.minor, knotToLut: knotMeasured.lut, knotBlend: 0, knotPeriod: [6, 6], knotTurn: turnTo(0, 0), turn: turnTo(0, 0), ...lookFrom(0, 0, 4, 1.6),
 };
 const point: SheetPoint = [2.1, -0.4, 1.1, -0.2];
 const close = (a: readonly number[], b: readonly number[], digits = 4): void =>
@@ -121,5 +121,35 @@ describe('the pose', () => {
     const tube = knotTubeRadius(120, 12, metrics);
     expect(tube).toBeLessThan(regular);
     expect(tube).toBeLessThanOrEqual(metrics.reach * 0.95 + 1e-9);
+  });
+
+  it('blends one closed torus knot into another without opening the sleeve', () => {
+    const a = knotMetrics({ p: 2, q: 3, major: 1.6, minor: 0.55 });
+    const b = knotMetrics({ p: 2, q: 5, major: 1.6, minor: 0.55 });
+    const start = { ...base, knot: 1, knotTube: 0.4, knotPeriod: [10, 4] as const, knotLut: a.lut, knotToP: 2, knotToQ: 5, knotToLut: b.lut, knotBlend: 0 };
+    const end = { ...start, knotBlend: 1 };
+    const mid = { ...start, knotBlend: 0.5 };
+    const spot: SheetPoint = [0, 0, 1.3, 0.4];
+    const first = knotPlace(start, spot);
+    const last = knotPlace(end, spot);
+    const between = knotPlace(mid, spot);
+    close(between.at, [
+      (first.at[0] + last.at[0]) / 2,
+      (first.at[1] + last.at[1]) / 2,
+      (first.at[2] + last.at[2]) / 2,
+    ]);
+    expect(Math.hypot(...between.normal)).toBeCloseTo(1, 4);
+    close(first.at, knotPlace(start, [0, 0, 1.3 + 10, 0.4]).at);
+    close(last.at, knotPlace(end, [0, 0, 1.3 + 10, 0.4]).at);
+    close(between.at, knotPlace(mid, [0, 0, 1.3 + 10, 0.4]).at);
+  });
+
+  it('measures every knot on the T(p,q) ladder and fits it a positive sleeve', () => {
+    for (const spec of KNOT_LADDER) {
+      const metrics = knotMetrics(spec);
+      expect(metrics.length).toBeGreaterThan(0);
+      expect(Number.isFinite(metrics.reach)).toBe(true);
+      expect(knotTubeRadius(120, 12, metrics)).toBeGreaterThan(0);
+    }
   });
 });

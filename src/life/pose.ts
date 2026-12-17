@@ -50,6 +50,14 @@ export interface Pose {
   readonly knotMinor: number;
   /** Curve parameter t at each arc fraction: the arc-length table for the sleeve. */
   readonly knotLut: Float32Array;
+  /** The knot being morphed to, while the knot types change. */
+  readonly knotToP: number;
+  readonly knotToQ: number;
+  readonly knotToMajor: number;
+  readonly knotToMinor: number;
+  readonly knotToLut: Float32Array;
+  /** 0 the source knot, 1 the target knot. */
+  readonly knotBlend: number;
   /** Chart periods of the knot wall: x along the rope, y around it. */
   readonly knotPeriod: readonly [number, number];
   /** The knot's own turn, column-major 3x3. */
@@ -74,6 +82,17 @@ export interface KnotSpec {
   readonly minor: number;
 }
 export const KNOT: KnotSpec = { p: 2, q: 3, major: 1.6, minor: 0.55 };
+/** A first ladder of torus knots, ordered by crossing number, for type morphs to target. */
+export const KNOT_LADDER: readonly KnotSpec[] = [
+  { p: 2, q: 3, major: 1.6, minor: 0.55 },
+  { p: 2, q: 5, major: 1.6, minor: 0.55 },
+  { p: 2, q: 7, major: 1.6, minor: 0.55 },
+  { p: 3, q: 4, major: 1.6, minor: 0.55 },
+  { p: 2, q: 9, major: 1.6, minor: 0.55 },
+  { p: 3, q: 5, major: 1.6, minor: 0.55 },
+  { p: 4, q: 5, major: 1.6, minor: 0.55 },
+  { p: 5, q: 7, major: 1.6, minor: 0.55 },
+];
 /** Samples in the arc-length table: enough that neighbouring cells never jump. */
 export const KNOT_LUT_SIZE = 256;
 
@@ -219,6 +238,11 @@ uniform float u_knotP;
 uniform float u_knotQ;
 uniform float u_knotMajor;
 uniform float u_knotMinor;
+uniform float u_knotToP;
+uniform float u_knotToQ;
+uniform float u_knotToMajor;
+uniform float u_knotToMinor;
+uniform float u_knotBlend;
 uniform highp sampler2D u_knotLut;
 // size: how much larger than its sheet the board is here. open: 0 at the pole, where it is infinite.
 void place(vec4 p, out vec3 at, out vec3 normal, out float size, out float open) {
@@ -269,21 +293,15 @@ void place(vec4 p, out vec3 at, out vec3 normal, out float size, out float open)
   at = (normal - vec3(0.0, 0.0, 1.0)) / k + vec3(0.0, 0.0, k);
 }
 
-// THE KNOT: the chart is the tube around a torus knot (x along the rope, y around it).
-void placeKnot(vec4 p, out vec3 at, out vec3 normal, out float size, out float open) {
-  size = 1.0;
-  open = 1.0;
-  float P = u_knotP;
-  float Q = u_knotQ;
-  float R = u_knotMajor;
-  float r = u_knotMinor;
+// One torus knot: the chart is the tube around it (x along the rope, y around it).
+void placeKnotCurve(vec4 p, float P, float Q, float R, float r, int row, out vec3 at, out vec3 normal) {
   // x is arc length on the chart; the table turns it into the curve's parameter.
   float s = p.x / u_knotPeriod.x;
   s = s - floor(s);
   float pos = s * ${(KNOT_LUT_SIZE - 1).toFixed(1)};
   int i0 = min(int(floor(pos)), ${KNOT_LUT_SIZE - 1});
   int i1 = min(i0 + 1, ${KNOT_LUT_SIZE - 1});
-  float t = mix(texelFetch(u_knotLut, ivec2(i0, 0), 0).x, texelFetch(u_knotLut, ivec2(i1, 0), 0).x, pos - float(i0));
+  float t = mix(texelFetch(u_knotLut, ivec2(i0, row), 0).x, texelFetch(u_knotLut, ivec2(i1, row), 0).x, pos - float(i0));
   float cq = cos(Q * t);
   float sq = sin(Q * t);
   float cp = cos(P * t);
@@ -301,6 +319,25 @@ void placeKnot(vec4 p, out vec3 at, out vec3 normal, out float size, out float o
   normal = cos(a) * n + sin(a) * b;
   at = u_knotTurn * at;
   normal = u_knotTurn * normal;
+}
+
+// Between two closed knots the chart is their blend: both are closed, so the sleeve has no seam.
+void placeKnot(vec4 p, out vec3 at, out vec3 normal, out float size, out float open) {
+  size = 1.0;
+  open = 1.0;
+  vec3 atA;
+  vec3 normalA;
+  placeKnotCurve(p, u_knotP, u_knotQ, u_knotMajor, u_knotMinor, 0, atA, normalA);
+  if (u_knotBlend <= 0.001) {
+    at = atA;
+    normal = normalA;
+    return;
+  }
+  vec3 atB;
+  vec3 normalB;
+  placeKnotCurve(p, u_knotToP, u_knotToQ, u_knotToMajor, u_knotToMinor, 1, atB, normalB);
+  at = mix(atA, atB, u_knotBlend);
+  normal = normalize(mix(normalA, normalB, u_knotBlend));
 }`;
 
 const smoothstep = (low: number, high: number, value: number): number => {
@@ -378,8 +415,15 @@ function rolled(pose: Pose, x: number, y: number): Placed {
   return { at: [held[0], held[1] + RING_RAISE * bend * Math.cos(pose.tip) ** 2, held[2]], normal: turned(pose.turn, normal), size, open };
 }
 
-/** The tube around the torus knot: p[2] is along the rope, p[3] around it. */
-export function knotPlace(pose: Pose, p: SheetPoint): Placed {
+function knotCurvePlace(
+  pose: Pose,
+  p: SheetPoint,
+  turns: number,
+  q: number,
+  R: number,
+  r: number,
+  lut: Float32Array
+): { at: Vec3; normal: Vec3 } {
   const x = p[2];
   const y = p[3];
   const px = pose.knotPeriod[0];
@@ -388,11 +432,7 @@ export function knotPlace(pose: Pose, p: SheetPoint): Placed {
   const atIndex = s * (KNOT_LUT_SIZE - 1);
   const i0 = Math.min(KNOT_LUT_SIZE - 1, Math.floor(atIndex));
   const i1 = Math.min(KNOT_LUT_SIZE - 1, i0 + 1);
-  const t = pose.knotLut[i0]! + (pose.knotLut[i1]! - pose.knotLut[i0]!) * (atIndex - i0);
-  const turns = pose.knotP;
-  const q = pose.knotQ;
-  const R = pose.knotMajor;
-  const r = pose.knotMinor;
+  const t = lut[i0]! + (lut[i1]! - lut[i0]!) * (atIndex - i0);
   const cq = Math.cos(q * t);
   const sq = Math.sin(q * t);
   const cp = Math.cos(turns * t);
@@ -425,7 +465,27 @@ export function knotPlace(pose: Pose, p: SheetPoint): Placed {
     C[2] + pose.knotTube * (ca * n[2] + sa * b[2]),
   ];
   const normal: Vec3 = [ca * n[0] + sa * b[0], ca * n[1] + sa * b[1], ca * n[2] + sa * b[2]];
-  return { at: turned(pose.knotTurn, at), normal: turned(pose.knotTurn, normal), size: 1, open: 1 };
+  return { at: turned(pose.knotTurn, at), normal: turned(pose.knotTurn, normal) };
+}
+
+/** The tube around the torus knot: p[2] is along the rope, p[3] around it. */
+export function knotPlace(pose: Pose, p: SheetPoint): Placed {
+  const a = knotCurvePlace(pose, p, pose.knotP, pose.knotQ, pose.knotMajor, pose.knotMinor, pose.knotLut);
+  if (pose.knotBlend <= 0.001) return { ...a, size: 1, open: 1 };
+  const b = knotCurvePlace(pose, p, pose.knotToP, pose.knotToQ, pose.knotToMajor, pose.knotToMinor, pose.knotToLut);
+  const k = pose.knotBlend;
+  const n: Vec3 = [
+    a.normal[0] + (b.normal[0] - a.normal[0]) * k,
+    a.normal[1] + (b.normal[1] - a.normal[1]) * k,
+    a.normal[2] + (b.normal[2] - a.normal[2]) * k,
+  ];
+  const nl = Math.hypot(...n) || 1;
+  return {
+    at: [a.at[0] + (b.at[0] - a.at[0]) * k, a.at[1] + (b.at[1] - a.at[1]) * k, a.at[2] + (b.at[2] - a.at[2]) * k],
+    normal: [n[0] / nl, n[1] / nl, n[2] / nl],
+    size: 1,
+    open: 1,
+  };
 }
 
 /** Where the centre of a cell is. */

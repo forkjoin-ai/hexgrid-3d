@@ -403,7 +403,7 @@ export class BoardRenderer {
 
     this.knotLutTexture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.knotLutTexture);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R32F, KNOT_LUT_SIZE, 1);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R32F, KNOT_LUT_SIZE, 2);
     for (const axis of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, axis, gl.CLAMP_TO_EDGE);
     for (const size of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, size, gl.NEAREST);
 
@@ -472,6 +472,7 @@ export class BoardRenderer {
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.knotLutTexture);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, KNOT_LUT_SIZE, 1, gl.RED, gl.FLOAT, view.knotLut);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 1, KNOT_LUT_SIZE, 1, gl.RED, gl.FLOAT, view.knotToLut);
     gl.useProgram(this.program);
     gl.uniform1i(this.uniform('u_film'), 2);
     gl.uniform1i(this.uniform('u_knotLut'), 3);
@@ -496,6 +497,11 @@ export class BoardRenderer {
     gl.uniform1f(this.uniform('u_knotQ'), view.knotQ);
     gl.uniform1f(this.uniform('u_knotMajor'), view.knotMajor);
     gl.uniform1f(this.uniform('u_knotMinor'), view.knotMinor);
+    gl.uniform1f(this.uniform('u_knotToP'), view.knotToP);
+    gl.uniform1f(this.uniform('u_knotToQ'), view.knotToQ);
+    gl.uniform1f(this.uniform('u_knotToMajor'), view.knotToMajor);
+    gl.uniform1f(this.uniform('u_knotToMinor'), view.knotToMinor);
+    gl.uniform1f(this.uniform('u_knotBlend'), view.knotBlend);
     gl.uniform2f(this.uniform('u_knotPeriod'), ...this.knotPeriod);
     gl.uniformMatrix3fv(this.uniform('u_knotTurn'), false, view.knotTurn);
     gl.uniform1f(this.uniform('u_roll'), view.roll);
