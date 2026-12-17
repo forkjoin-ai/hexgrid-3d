@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'bun:test';
-import { knotPlace, lookFrom, place, placeBoth, project, turnTo, type Pose, type SheetPoint } from '../../src/life/pose';
+import { KNOT, knotMetrics, knotPlace, knotTubeRadius, lookFrom, place, placeBoth, project, turnTo, type Pose, type SheetPoint } from '../../src/life/pose';
 
+const knotMeasured = knotMetrics(KNOT);
 const base: Pose = {
-  flat: 0, skin: 0, pan: [0, 0], span: [0.6, 0.67], roll: 0, ring: [0.33, 0.54], tip: 0, grow: 0.55, knot: 0, knotTube: 0, knotPeriod: [6, 6], knotTurn: turnTo(0, 0), turn: turnTo(0, 0), ...lookFrom(0, 0, 4, 1.6),
+  flat: 0, skin: 0, pan: [0, 0], span: [0.6, 0.67], roll: 0, ring: [0.33, 0.54], tip: 0, grow: 0.55, knot: 0, knotTube: 0, knotP: KNOT.p, knotQ: KNOT.q, knotMajor: KNOT.major, knotMinor: KNOT.minor, knotLut: knotMeasured.lut, knotPeriod: [6, 6], knotTurn: turnTo(0, 0), turn: turnTo(0, 0), ...lookFrom(0, 0, 4, 1.6),
 };
 const point: SheetPoint = [2.1, -0.4, 1.1, -0.2];
 const close = (a: readonly number[], b: readonly number[], digits = 4): void =>
@@ -96,5 +97,29 @@ describe('the pose', () => {
     close(here.at, knotPlace(knot, [0, 0, 0.7 + 6, 0.3]).at);
     close(here.at, knotPlace(knot, [0, 0, 0.7, 0.3 + 4]).at);
     expect(Math.hypot(...here.normal)).toBeCloseTo(1, 4);
+  });
+
+  it('makes equal arc fractions equal steps along the rope, and keeps the tube inside its reach', () => {
+    const metrics = knotMetrics({ p: 2, q: 3, major: 1.6, minor: 0.55 });
+    const knot = { ...base, knot: 1, knotPeriod: [10, 4] as const, knotLut: metrics.lut };
+    const steps = 64;
+    const around = Array.from({ length: steps }, (_, index) => knotPlace(knot, [0, 0, (index / steps) * 10, 0]).at);
+    const chords = around.map((at, index) => {
+      const next = around[(index + 1) % steps]!;
+      return Math.hypot(next[0] - at[0], next[1] - at[1], next[2] - at[2]);
+    });
+    expect(Math.max(...chords) / Math.min(...chords)).toBeLessThan(1.01);
+    expect(metrics.length).toBeGreaterThan(20);
+    const tube = knotTubeRadius(120, 12, metrics);
+    expect(tube).toBeGreaterThan(0);
+    expect(tube).toBeLessThanOrEqual(metrics.reach * 0.95 + 1e-9);
+  });
+
+  it('holds a fat knot inside its reach instead of letting the rope touch itself', () => {
+    const metrics = knotMetrics({ p: 2, q: 7, major: 1.6, minor: 0.55 });
+    const regular = (metrics.length * 12) / (2 * Math.PI * 120);
+    const tube = knotTubeRadius(120, 12, metrics);
+    expect(tube).toBeLessThan(regular);
+    expect(tube).toBeLessThanOrEqual(metrics.reach * 0.95 + 1e-9);
   });
 });

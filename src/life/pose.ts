@@ -43,6 +43,13 @@ export interface Pose {
   readonly knot: number;
   /** Radius of the rope around the knot curve, in world units. */
   readonly knotTube: number;
+  /** The live torus knot: T(p,q) with its torus radii. */
+  readonly knotP: number;
+  readonly knotQ: number;
+  readonly knotMajor: number;
+  readonly knotMinor: number;
+  /** Curve parameter t at each arc fraction: the arc-length table for the sleeve. */
+  readonly knotLut: Float32Array;
   /** Chart periods of the knot wall: x along the rope, y around it. */
   readonly knotPeriod: readonly [number, number];
   /** The knot's own turn, column-major 3x3. */
@@ -60,28 +67,104 @@ export const RING_SWELL = 1.2;
 /** Its near side looms, so it is held up by this much to look centred. */
 export const RING_RAISE = 0.13;
 /** The knot the knot view embeds: a trefoil T(2,3) on a torus, in world units. */
-export const KNOT = { p: 2, q: 3, major: 1.6, minor: 0.55 } as const;
-/** Arc length of that knot curve; sampled once. */
-export const KNOT_LENGTH = (() => {
-  const steps = 4096;
-  let length = 0;
-  let previous: Vec3 | null = null;
-  for (let index = 0; index < steps; index += 1) {
-    const t = (index / steps) * 2 * Math.PI;
-    const cq = Math.cos(KNOT.q * t);
-    const at: Vec3 = [
-      (KNOT.major + KNOT.minor * cq) * Math.cos(KNOT.p * t),
-      (KNOT.major + KNOT.minor * cq) * Math.sin(KNOT.p * t),
-      KNOT.minor * Math.sin(KNOT.q * t),
-    ];
-    if (previous !== null) length += Math.hypot(at[0] - previous[0], at[1] - previous[1], at[2] - previous[2]);
+export interface KnotSpec {
+  readonly p: number;
+  readonly q: number;
+  readonly major: number;
+  readonly minor: number;
+}
+export const KNOT: KnotSpec = { p: 2, q: 3, major: 1.6, minor: 0.55 };
+/** Samples in the arc-length table: enough that neighbouring cells never jump. */
+export const KNOT_LUT_SIZE = 256;
+
+export interface KnotMetrics {
+  readonly length: number;
+  /** Curve parameter t at each arc fraction i/(KNOT_LUT_SIZE - 1). */
+  readonly lut: Float32Array;
+  /** Safe tube radius: the curvature radius and half the nearest non-local approach. */
+  readonly reach: number;
+}
+
+function knotPoint(spec: KnotSpec, t: number): Vec3 {
+  const cq = Math.cos(spec.q * t);
+  return [
+    (spec.major + spec.minor * cq) * Math.cos(spec.p * t),
+    (spec.major + spec.minor * cq) * Math.sin(spec.p * t),
+    spec.minor * Math.sin(spec.q * t),
+  ];
+}
+
+/**
+ * Measure a torus knot once per parameter change: its length, the arc-length
+ * table that makes equal chart steps equal steps along the rope, and its reach
+ * (how fat a tube can be before it touches itself or its own bend).
+ */
+export function knotMetrics(spec: KnotSpec): KnotMetrics {
+  const dense = 2048;
+  const arc = new Float64Array(dense + 1);
+  let previous = knotPoint(spec, 0);
+  for (let i = 1; i <= dense; i += 1) {
+    const at = knotPoint(spec, ((i % dense) / dense) * 2 * Math.PI);
+    arc[i] = arc[i - 1]! + Math.hypot(at[0] - previous[0], at[1] - previous[1], at[2] - previous[2]);
     previous = at;
   }
-  return length;
-})();
-/** The rope radius that keeps the hexagons regular on a columns x rows chart. */
-export function knotTubeRadius(columns: number, rows: number): number {
-  return columns > 0 ? (KNOT_LENGTH * rows) / (2 * Math.PI * columns) : 0;
+  const length = arc[dense]!;
+  const lut = new Float32Array(KNOT_LUT_SIZE);
+  let j = 0;
+  for (let i = 0; i < KNOT_LUT_SIZE; i += 1) {
+    const target = (i / (KNOT_LUT_SIZE - 1)) * length;
+    while (j < dense - 1 && arc[j + 1]! < target) j += 1;
+    const span = arc[j + 1]! - arc[j]!;
+    const f = span > 1e-12 ? (target - arc[j]!) / span : 0;
+    lut[i] = ((j + f) / dense) * 2 * Math.PI;
+  }
+  const samples = 256;
+  const points: Vec3[] = [];
+  for (let i = 0; i < samples; i += 1) points.push(knotPoint(spec, (i / samples) * 2 * Math.PI));
+  let near = Infinity;
+  for (let i = 0; i < samples; i += 1) {
+    for (let k = i + 1; k < samples; k += 1) {
+      const apart = (Math.min(k - i, samples - (k - i)) / samples) * 2 * Math.PI;
+      if (apart < 0.5) continue;
+      const a = points[i]!;
+      const b = points[k]!;
+      const d = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+      if (d < near) near = d;
+    }
+  }
+  let maxCurvature = 0;
+  const step = 1e-3;
+  for (let i = 0; i < samples; i += 1) {
+    const t = (i / samples) * 2 * Math.PI;
+    const a = knotPoint(spec, t - step);
+    const b = knotPoint(spec, t + step);
+    const c = points[i]!;
+    const d1: Vec3 = [(b[0] - a[0]) / (2 * step), (b[1] - a[1]) / (2 * step), (b[2] - a[2]) / (2 * step)];
+    const d2: Vec3 = [
+      (b[0] - 2 * c[0] + a[0]) / (step * step),
+      (b[1] - 2 * c[1] + a[1]) / (step * step),
+      (b[2] - 2 * c[2] + a[2]) / (step * step),
+    ];
+    const cross: Vec3 = [
+      d1[1] * d2[2] - d1[2] * d2[1],
+      d1[2] * d2[0] - d1[0] * d2[2],
+      d1[0] * d2[1] - d1[1] * d2[0],
+    ];
+    const speed = Math.hypot(...d1) || 1e-9;
+    maxCurvature = Math.max(maxCurvature, Math.hypot(...cross) / speed ** 3);
+  }
+  const bend = maxCurvature > 1e-9 ? 1 / maxCurvature : Infinity;
+  return { length, lut, reach: Math.min(near / 2, bend) };
+}
+
+/**
+ * The rope radius that keeps the hexagons regular on a columns x rows chart;
+ * if that would make the tube touch itself, the reach wins.
+ */
+export function knotTubeRadius(columns: number, rows: number, metrics: KnotMetrics = knotMetrics(KNOT)): number {
+  if (columns <= 0) return 0;
+  const regular = (metrics.length * rows) / (2 * Math.PI * columns);
+  return Math.min(regular, metrics.reach * 0.95);
 }
 /** Nothing is drawn this near the pole: it is at the horizon, and one cell there would fill the sky. */
 export const HORIZON = 0.02;
@@ -132,6 +215,11 @@ uniform float u_roll;
 uniform vec2 u_ring;
 uniform float u_tip;
 uniform float u_grow;
+uniform float u_knotP;
+uniform float u_knotQ;
+uniform float u_knotMajor;
+uniform float u_knotMinor;
+uniform highp sampler2D u_knotLut;
 // size: how much larger than its sheet the board is here. open: 0 at the pole, where it is infinite.
 void place(vec4 p, out vec3 at, out vec3 normal, out float size, out float open) {
   size = 1.0;
@@ -185,11 +273,17 @@ void place(vec4 p, out vec3 at, out vec3 normal, out float size, out float open)
 void placeKnot(vec4 p, out vec3 at, out vec3 normal, out float size, out float open) {
   size = 1.0;
   open = 1.0;
-  float P = ${KNOT.p.toFixed(3)};
-  float Q = ${KNOT.q.toFixed(3)};
-  float R = ${KNOT.major.toFixed(3)};
-  float r = ${KNOT.minor.toFixed(3)};
-  float t = 6.283185307179586 * p.x / u_knotPeriod.x;
+  float P = u_knotP;
+  float Q = u_knotQ;
+  float R = u_knotMajor;
+  float r = u_knotMinor;
+  // x is arc length on the chart; the table turns it into the curve's parameter.
+  float s = p.x / u_knotPeriod.x;
+  s = s - floor(s);
+  float pos = s * ${(KNOT_LUT_SIZE - 1).toFixed(1)};
+  int i0 = min(int(floor(pos)), ${KNOT_LUT_SIZE - 1});
+  int i1 = min(i0 + 1, ${KNOT_LUT_SIZE - 1});
+  float t = mix(texelFetch(u_knotLut, ivec2(i0, 0), 0).x, texelFetch(u_knotLut, ivec2(i1, 0), 0).x, pos - float(i0));
   float cq = cos(Q * t);
   float sq = sin(Q * t);
   float cp = cos(P * t);
@@ -290,8 +384,15 @@ export function knotPlace(pose: Pose, p: SheetPoint): Placed {
   const y = p[3];
   const px = pose.knotPeriod[0];
   const py = pose.knotPeriod[1];
-  const t = (2 * Math.PI * x) / px;
-  const { p: turns, q, major: R, minor: r } = KNOT;
+  const s = x / px - Math.floor(x / px);
+  const atIndex = s * (KNOT_LUT_SIZE - 1);
+  const i0 = Math.min(KNOT_LUT_SIZE - 1, Math.floor(atIndex));
+  const i1 = Math.min(KNOT_LUT_SIZE - 1, i0 + 1);
+  const t = pose.knotLut[i0]! + (pose.knotLut[i1]! - pose.knotLut[i0]!) * (atIndex - i0);
+  const turns = pose.knotP;
+  const q = pose.knotQ;
+  const R = pose.knotMajor;
+  const r = pose.knotMinor;
   const cq = Math.cos(q * t);
   const sq = Math.sin(q * t);
   const cp = Math.cos(turns * t);

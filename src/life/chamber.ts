@@ -42,7 +42,7 @@ import {
   type MediaArm,
   type TritonDecoders,
 } from './media';
-import { FIELD_OF_VIEW, FOCAL, KNOT, RING_SWELL, knotPlace, knotTubeRadius, lookFrom, place, project, projectAt, turnTo, type Pose, type SheetPoint, type Vec3 } from './pose';
+import { FIELD_OF_VIEW, FOCAL, KNOT, RING_SWELL, knotMetrics, knotPlace, knotTubeRadius, lookFrom, place, project, projectAt, turnTo, type KnotSpec, type Pose, type SheetPoint, type Vec3 } from './pose';
 import { BoardRenderer, MAX_ITEMS, type BoardSheet, type TerritoryFrame } from './renderer';
 import { buildWall, type Wall } from './wall';
 
@@ -88,6 +88,8 @@ export interface ChamberOptions {
   readonly onTravel?: (way: ChamberTravel) => void;
   readonly view?: ChamberView;
   readonly finish?: ChamberFinish;
+  /** The torus knot the knot shape embeds; defaults to T(2,3). */
+  readonly knot?: Partial<KnotSpec>;
   /** The board's own gaze came to rest on an item, with nobody at the controls. */
   readonly onGaze?: (item: number) => void;
 }
@@ -117,6 +119,8 @@ export interface ChamberReport {
   readonly view: ChamberView;
   /** True while the board is changing shape. */
   readonly moving: boolean;
+  /** The live torus knot and its auto-fitted rope radius. */
+  readonly knot: { readonly p: number; readonly q: number; readonly major: number; readonly minor: number; readonly tube: number };
 }
 
 export interface Chamber {
@@ -133,6 +137,8 @@ export interface Chamber {
   focus(item: number): void;
   /** Change shape. The same cells move over, and the game goes on. */
   show(view: ChamberView): void;
+  /** Retune the torus knot (p, q, radii); the sleeve and its rope radius follow. */
+  setKnot(next: Partial<KnotSpec>): void;
   /** What the board is made of. */
   finish(finish: ChamberFinish): void;
   zoomBy(factor: number): void;
@@ -198,7 +204,9 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   const wall = normalWall;
   const middles = normalMiddles;
   const sheet: BoardSheet = { wall, across: wall.sphereAcross, middles, knot: knotWall };
-  const knotTube = knotTubeRadius(knotWall.columns, knotWall.rows);
+  let knotSpec: KnotSpec = { ...KNOT, ...(options.knot ?? {}) };
+  let knotMeas = knotMetrics(knotSpec);
+  let knotTube = knotTubeRadius(knotWall.columns, knotWall.rows, knotMeas);
   const knotPeriod = knotWall.ring.period;
   const topology = (): LifeTopology => {
     if (view === 'sphere') return round;
@@ -420,7 +428,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     const half = Math.min(FIELD_OF_VIEW / 2, Math.atan(Math.tan(FIELD_OF_VIEW / 2) * aspect()));
     const ball = 1.09 / Math.sin(half);
     // The knot's own reach: the trefoil curve plus the hose around it.
-    const hose = (KNOT.major + KNOT.minor + knotTube) * 1.06 / Math.sin(half) + 0.4;
+    const hose = (knotSpec.major + knotSpec.minor + knotTube) * 1.06 / Math.sin(half) + 0.4;
     // The wall fills the height; a narrow window sees part of it and moves across. Halfway,
     // the sheet needs a little more room than either.
     const bent = 1.32 * FOCAL + 0.4;
@@ -462,6 +470,11 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       eye,
       knot: knotMorph,
       knotTube,
+      knotP: knotSpec.p,
+      knotQ: knotSpec.q,
+      knotMajor: knotSpec.major,
+      knotMinor: knotSpec.minor,
+      knotLut: knotMeas.lut,
       knotPeriod,
       knotTurn: turnTo(hand.knot[0], hand.knot[1]),
       turn: turnTo(yaw * ball, hand.sphere[1] * ball + RING_TILT * smooth(roll)),
@@ -1056,6 +1069,14 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       if (reduced) for (let index = 0; index < 60; index += 1) generation();
       attention.wake();
     },
+    setKnot: (next) => {
+      const merged = { ...knotSpec, ...next };
+      if (![merged.p, merged.q, merged.major, merged.minor].every((value) => Number.isFinite(value) && value > 0)) return;
+      knotSpec = merged;
+      knotMeas = knotMetrics(knotSpec);
+      knotTube = knotTubeRadius(knotWall.columns, knotWall.rows, knotMeas);
+      attention.wake();
+    },
     finish: (next) => {
       finish = next;
       slots.forEach((slot, item) => {
@@ -1092,6 +1113,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         frameMs,
         view,
         moving: formLeft > 0,
+        knot: { p: knotSpec.p, q: knotSpec.q, major: knotSpec.major, minor: knotSpec.minor, tube: knotTube },
         items: occupied().map((index) => {
           const slot = slots[index]!;
           const spot = projectAt(now, middles[anchors[index]!]!, knotMiddles[anchors[index]!]!, 0.04);

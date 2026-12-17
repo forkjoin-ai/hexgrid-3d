@@ -8,7 +8,7 @@
 
 import { FILM_COLOURS, FILM_INDEX, FILM_MAX_NM, FILM_STEPS } from './film';
 import { LAYER_SIZE, type ChamberFinish } from './media';
-import { HORIZON, PLACE_GLSL, type Pose } from './pose';
+import { HORIZON, KNOT_LUT_SIZE, PLACE_GLSL, type Pose } from './pose';
 import type { Wall } from './wall';
 
 export const MAX_ITEMS = 32;
@@ -284,6 +284,7 @@ export class BoardRenderer {
   private staleMips = false;
   private readonly period: readonly [number, number];
   private readonly knotPeriod: readonly [number, number];
+  private readonly knotLutTexture: WebGLTexture;
 
   /** Throws when the browser has no WebGL2; the caller shows the list instead. */
   constructor(canvas: HTMLCanvasElement, sheet: BoardSheet, itemCount: number) {
@@ -400,6 +401,12 @@ export class BoardRenderer {
     for (const axis of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, axis, gl.CLAMP_TO_EDGE);
     for (const size of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, size, gl.LINEAR);
 
+    this.knotLutTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.knotLutTexture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R32F, KNOT_LUT_SIZE, 1);
+    for (const axis of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, axis, gl.CLAMP_TO_EDGE);
+    for (const size of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, size, gl.NEAREST);
+
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE);
     gl.clearColor(0, 0, 0, 0);
@@ -462,8 +469,12 @@ export class BoardRenderer {
     const caught = view.finish === 'blue' ? BLUE_CATCH : CLEAR_CATCH;
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.filmTexture);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.knotLutTexture);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, KNOT_LUT_SIZE, 1, gl.RED, gl.FLOAT, view.knotLut);
     gl.useProgram(this.program);
     gl.uniform1i(this.uniform('u_film'), 2);
+    gl.uniform1i(this.uniform('u_knotLut'), 3);
     gl.uniform1f(this.uniform('u_sheen'), view.finish === 'film' ? 1 : 0);
     gl.uniform1f(this.uniform('u_time'), view.time);
     gl.uniform3f(this.uniform('u_glass'), ...glass);
@@ -481,6 +492,10 @@ export class BoardRenderer {
     gl.uniform1i(this.uniform('u_ground'), view.ground);
     gl.uniform1f(this.uniform('u_knot'), view.knot);
     gl.uniform1f(this.uniform('u_knotTube'), view.knotTube);
+    gl.uniform1f(this.uniform('u_knotP'), view.knotP);
+    gl.uniform1f(this.uniform('u_knotQ'), view.knotQ);
+    gl.uniform1f(this.uniform('u_knotMajor'), view.knotMajor);
+    gl.uniform1f(this.uniform('u_knotMinor'), view.knotMinor);
     gl.uniform2f(this.uniform('u_knotPeriod'), ...this.knotPeriod);
     gl.uniformMatrix3fv(this.uniform('u_knotTurn'), false, view.knotTurn);
     gl.uniform1f(this.uniform('u_roll'), view.roll);
@@ -505,6 +520,7 @@ export class BoardRenderer {
     gl.deleteTexture(this.layers);
     gl.deleteTexture(this.stateTexture);
     gl.deleteTexture(this.filmTexture);
+    gl.deleteTexture(this.knotLutTexture);
     gl.deleteProgram(this.program);
   }
 }
