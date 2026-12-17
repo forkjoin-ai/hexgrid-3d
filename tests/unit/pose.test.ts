@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'bun:test';
-import { lookFrom, place, project, turnTo, type Pose, type SheetPoint } from '../../src/life/pose';
+import { knotPlace, lookFrom, place, placeBoth, project, turnTo, type Pose, type SheetPoint } from '../../src/life/pose';
 
 const base: Pose = {
-  flat: 0, skin: 0, pan: [0, 0], span: [0.6, 0.67], roll: 0, ring: [0.33, 0.54], tip: 0, grow: 0.55, knot: 0, knotTube: 0, turn: turnTo(0, 0), ...lookFrom(0, 0, 4, 1.6),
+  flat: 0, skin: 0, pan: [0, 0], span: [0.6, 0.67], roll: 0, ring: [0.33, 0.54], tip: 0, grow: 0.55, knot: 0, knotTube: 0, knotPeriod: [6, 6], knotTurn: turnTo(0, 0), turn: turnTo(0, 0), ...lookFrom(0, 0, 4, 1.6),
 };
 const point: SheetPoint = [2.1, -0.4, 1.1, -0.2];
 const close = (a: readonly number[], b: readonly number[], digits = 4): void =>
@@ -71,5 +71,30 @@ describe('the pose', () => {
         expect(normal.reduce((sum, value, axis) => sum + value * (middle[axis]! - at[axis]!), 0)).toBeGreaterThan(0);
       }
     }
+  });
+
+  it('blends from the ordinary shape to the knot tube without a jump', () => {
+    const knot = { ...base, knot: 1, knotTube: 0.3, knotPeriod: [6, 6] as const, knotTurn: turnTo(0, 0) };
+    const spot: SheetPoint = [0, 0, 1.1, 0.5];
+    const plain = place({ ...base, knot: 0 }, spot);
+    const sleeve = knotPlace(knot, spot);
+    const start = placeBoth({ ...base, knot: 0 }, spot, spot);
+    const end = placeBoth(knot, spot, spot);
+    close(start.at, plain.at);
+    close(end.at, sleeve.at);
+    close(end.normal, sleeve.normal);
+    const half = placeBoth({ ...base, knot: 0.5, knotTube: 0.3, knotPeriod: [6, 6], knotTurn: turnTo(0, 0) }, spot, spot);
+    close(
+      half.at,
+      [plain.at[0] + (sleeve.at[0] - plain.at[0]) * 0.5, plain.at[1] + (sleeve.at[1] - plain.at[1]) * 0.5, plain.at[2] + (sleeve.at[2] - plain.at[2]) * 0.5]
+    );
+  });
+
+  it('closes the knot sleeve in both chart directions, with a unit normal', () => {
+    const knot = { ...base, knot: 1, knotTube: 0.3, knotPeriod: [6, 4] as const, knotTurn: turnTo(0, 0) };
+    const here = knotPlace(knot, [0, 0, 0.7, 0.3]);
+    close(here.at, knotPlace(knot, [0, 0, 0.7 + 6, 0.3]).at);
+    close(here.at, knotPlace(knot, [0, 0, 0.7, 0.3 + 4]).at);
+    expect(Math.hypot(...here.normal)).toBeCloseTo(1, 4);
   });
 });

@@ -39,10 +39,14 @@ export interface Pose {
   readonly ring: readonly [number, number];
   /** The sphere's own rotation, or the ring's tilt, column-major 3x3. */
   readonly turn: Float32Array;
-  /** 1 when the wall chart is the knot tube (x along the rope, y around it), else 0. */
+  /** Blend from the ordinary shapes (0) to the knot tube (1). */
   readonly knot: number;
   /** Radius of the rope around the knot curve, in world units. */
   readonly knotTube: number;
+  /** Chart periods of the knot wall: x along the rope, y around it. */
+  readonly knotPeriod: readonly [number, number];
+  /** The knot's own turn, column-major 3x3. */
+  readonly knotTurn: Float32Array;
   /** Column-major 4x4 view-projection. */
   readonly matrix: Float32Array;
   readonly eye: Vec3;
@@ -128,8 +132,6 @@ uniform float u_roll;
 uniform vec2 u_ring;
 uniform float u_tip;
 uniform float u_grow;
-uniform float u_knot;
-uniform float u_knotTube;
 // size: how much larger than its sheet the board is here. open: 0 at the pole, where it is infinite.
 void place(vec4 p, out vec3 at, out vec3 normal, out float size, out float open) {
   size = 1.0;
@@ -137,33 +139,6 @@ void place(vec4 p, out vec3 at, out vec3 normal, out float size, out float open)
   vec2 wall = p.zw - u_pan;
   float k = 1.0 - u_flat;
   if (k < 0.002) {
-    if (u_knot > 0.5) {
-      // The knot is the surface: the wall chart is the tube around a torus
-      // knot (x along the rope, y around it). Over and under are depth.
-      float P = ${KNOT.p.toFixed(3)};
-      float Q = ${KNOT.q.toFixed(3)};
-      float R = ${KNOT.major.toFixed(3)};
-      float r = ${KNOT.minor.toFixed(3)};
-      float t = 6.283185307179586 * wall.x / u_period.x;
-      float cq = cos(Q * t);
-      float sq = sin(Q * t);
-      float cp = cos(P * t);
-      float sp = sin(P * t);
-      vec3 C = vec3((R + r * cq) * cp, (R + r * cq) * sp, r * sq);
-      vec3 T = normalize(vec3(
-        -(R + r * cq) * P * sp - r * Q * sq * cp,
-         (R + r * cq) * P * cp - r * Q * sq * sp,
-         r * Q * cq));
-      float radial = length(C.xy);
-      vec3 n = normalize(vec3(C.x * (radial - R), C.y * (radial - R), C.z * radial));
-      vec3 b = normalize(cross(T, n));
-      float a = 6.283185307179586 * wall.y / u_period.y;
-      at = C + u_knotTube * (cos(a) * n + sin(a) * b);
-      normal = cos(a) * n + sin(a) * b;
-      at = u_turn * at;
-      normal = u_turn * normal;
-      return;
-    }
     float tube = smoothstep(0.0, 0.6, u_roll);
     float bend = smoothstep(0.35, 1.0, u_roll);
     at = vec3(wall, 0.0);
@@ -204,6 +179,34 @@ void place(vec4 p, out vec3 at, out vec3 normal, out float size, out float open)
   vec2 a = mix(p.xy * mix(vec2(1.0), u_span, u_flat), wall * mix(1.0 / u_span, vec2(1.0), u_flat), u_skin) * k;
   normal = u_turn * vec3(cos(a.y) * sin(a.x), sin(a.y), cos(a.y) * cos(a.x));
   at = (normal - vec3(0.0, 0.0, 1.0)) / k + vec3(0.0, 0.0, k);
+}
+
+// THE KNOT: the chart is the tube around a torus knot (x along the rope, y around it).
+void placeKnot(vec4 p, out vec3 at, out vec3 normal, out float size, out float open) {
+  size = 1.0;
+  open = 1.0;
+  float P = ${KNOT.p.toFixed(3)};
+  float Q = ${KNOT.q.toFixed(3)};
+  float R = ${KNOT.major.toFixed(3)};
+  float r = ${KNOT.minor.toFixed(3)};
+  float t = 6.283185307179586 * p.x / u_knotPeriod.x;
+  float cq = cos(Q * t);
+  float sq = sin(Q * t);
+  float cp = cos(P * t);
+  float sp = sin(P * t);
+  vec3 C = vec3((R + r * cq) * cp, (R + r * cq) * sp, r * sq);
+  vec3 T = normalize(vec3(
+    -(R + r * cq) * P * sp - r * Q * sq * cp,
+     (R + r * cq) * P * cp - r * Q * sq * sp,
+     r * Q * cq));
+  float radial = length(C.xy);
+  vec3 n = normalize(vec3(C.x * (radial - R), C.y * (radial - R), C.z * radial));
+  vec3 b = normalize(cross(T, n));
+  float a = 6.283185307179586 * p.y / u_knotPeriod.y;
+  at = C + u_knotTube * (cos(a) * n + sin(a) * b);
+  normal = cos(a) * n + sin(a) * b;
+  at = u_knotTurn * at;
+  normal = u_knotTurn * normal;
 }`;
 
 const smoothstep = (low: number, high: number, value: number): number => {
@@ -247,7 +250,6 @@ function projected(pose: Pose, x: number, y: number): Placed {
 }
 
 function rolled(pose: Pose, x: number, y: number): Placed {
-  if (pose.knot > 0.5) return knotted(pose, x, y);
   const tube = smoothstep(0, 0.6, pose.roll);
   const bend = smoothstep(0.35, 1, pose.roll);
   if (tube < 0.002) return { at: [x, y, 0], normal: [0, 0, 1], size: 1, open: 1 };
@@ -282,20 +284,22 @@ function rolled(pose: Pose, x: number, y: number): Placed {
   return { at: [held[0], held[1] + RING_RAISE * bend * Math.cos(pose.tip) ** 2, held[2]], normal: turned(pose.turn, normal), size, open };
 }
 
-/** The tube around the torus knot: x along the rope, y around it. */
-function knotted(pose: Pose, x: number, y: number): Placed {
-  const px = 2 * Math.PI * pose.ring[1];
-  const py = 2 * Math.PI * pose.ring[0];
+/** The tube around the torus knot: p[2] is along the rope, p[3] around it. */
+export function knotPlace(pose: Pose, p: SheetPoint): Placed {
+  const x = p[2];
+  const y = p[3];
+  const px = pose.knotPeriod[0];
+  const py = pose.knotPeriod[1];
   const t = (2 * Math.PI * x) / px;
-  const { p, q, major: R, minor: r } = KNOT;
+  const { p: turns, q, major: R, minor: r } = KNOT;
   const cq = Math.cos(q * t);
   const sq = Math.sin(q * t);
-  const cp = Math.cos(p * t);
-  const sp = Math.sin(p * t);
+  const cp = Math.cos(turns * t);
+  const sp = Math.sin(turns * t);
   const C: Vec3 = [(R + r * cq) * cp, (R + r * cq) * sp, r * sq];
   const tangent: Vec3 = [
-    -(R + r * cq) * p * sp - r * q * sq * cp,
-    (R + r * cq) * p * cp - r * q * sq * sp,
+    -(R + r * cq) * turns * sp - r * q * sq * cp,
+    (R + r * cq) * turns * cp - r * q * sq * sp,
     r * q * cq,
   ];
   const length = Math.hypot(...tangent) || 1;
@@ -320,7 +324,7 @@ function knotted(pose: Pose, x: number, y: number): Placed {
     C[2] + pose.knotTube * (ca * n[2] + sa * b[2]),
   ];
   const normal: Vec3 = [ca * n[0] + sa * b[0], ca * n[1] + sa * b[1], ca * n[2] + sa * b[2]];
-  return { at: turned(pose.turn, at), normal: turned(pose.turn, normal), size: 1, open: 1 };
+  return { at: turned(pose.knotTurn, at), normal: turned(pose.knotTurn, normal), size: 1, open: 1 };
 }
 
 /** Where the centre of a cell is. */
@@ -339,6 +343,41 @@ export function place(pose: Pose, p: SheetPoint): Placed {
   const n: Vec3 = [Math.cos(b) * Math.sin(a), Math.sin(b), Math.cos(b) * Math.cos(a)];
   const normal = turned(pose.turn, n);
   return { at: [normal[0] / k, normal[1] / k, (normal[2] - 1) / k + k], normal, size: 1, open: 1 };
+}
+
+/** Where a point is while the board blends from the ordinary shape to the knot. */
+export function placeBoth(pose: Pose, ordinary: SheetPoint, knot: SheetPoint): Placed {
+  const a = place(pose, ordinary);
+  if (pose.knot <= 0) return a;
+  const b = knotPlace(pose, knot);
+  if (pose.knot >= 1) return b;
+  const mixv = (u: Vec3, v: Vec3): Vec3 => [u[0] + (v[0] - u[0]) * pose.knot, u[1] + (v[1] - u[1]) * pose.knot, u[2] + (v[2] - u[2]) * pose.knot];
+  const n = mixv(a.normal, b.normal);
+  const nl = Math.hypot(...n) || 1;
+  return {
+    at: mixv(a.at, b.at),
+    normal: [n[0] / nl, n[1] / nl, n[2] / nl],
+    size: a.size + (b.size - a.size) * pose.knot,
+    open: a.open + (b.open - a.open) * pose.knot,
+  };
+}
+
+/** project() over the blended pair. */
+export function projectAt(pose: Pose, ordinary: SheetPoint, knot: SheetPoint, height: number): { x: number; y: number; depth: number; size: number } | null {
+  const { at, normal, size, open } = placeBoth(pose, ordinary, knot);
+  if (open < HORIZON) return null;
+  const q: Vec3 = [at[0] + normal[0] * height * size, at[1] + normal[1] * height * size, at[2] + normal[2] * height * size];
+  const facing =
+    normal[0] * (pose.eye[0] - q[0]) + normal[1] * (pose.eye[1] - q[1]) + normal[2] * (pose.eye[2] - q[2]);
+  const m = pose.matrix;
+  const depth = m[3]! * q[0] + m[7]! * q[1] + m[11]! * q[2] + m[15]!;
+  if (facing <= 0 || depth <= 0.05) return null;
+  return {
+    x: (m[0]! * q[0] + m[4]! * q[1] + m[8]! * q[2]) / depth,
+    y: (m[1]! * q[0] + m[5]! * q[1] + m[9]! * q[2]) / depth,
+    depth,
+    size,
+  };
 }
 
 /** Where a point `height` above the board lands, in -1..1, or null when it faces away. */

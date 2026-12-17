@@ -20,6 +20,8 @@ export interface TerritoryFrame {
   readonly radius: number;
   /** The same territory on the wall: x, y, radius. */
   readonly wall: readonly [number, number, number];
+  /** The same territory on the knot chart: x, y, radius. */
+  readonly knotWall: readonly [number, number, number];
   readonly aspect: number;
   /** Raised height and brightness, 0..1. */
   readonly heat: number;
@@ -33,8 +35,8 @@ export interface BoardView extends Pose {
   readonly width: number;
   readonly height: number;
   readonly focus: number;
-  /** Whose neighbours are in force: 0 the sphere's, 1 the wall's, 2 the ring's. */
-  readonly ground: 0 | 1 | 2;
+  /** Whose neighbours are in force: 0 the sphere's, 1 the wall's, 2 the ring's, 3 the knot's. */
+  readonly ground: 0 | 1 | 2 | 3;
   readonly finish: ChamberFinish;
   /** Seconds, for the slow flow of the film. */
   readonly time: number;
@@ -46,6 +48,8 @@ export interface BoardSheet {
   readonly across: ReadonlyArray<readonly number[]>;
   /** Centre of each cell: longitude, latitude, wall x, wall y. */
   readonly middles: ReadonlyArray<readonly [number, number, number, number]>;
+  /** The same cells laid out for the knot sleeve. */
+  readonly knot?: Wall;
 }
 
 const STATE_WIDTH = 64;
@@ -63,6 +67,11 @@ uniform vec4 u_frame[${MAX_ITEMS}];
 uniform vec4 u_wall[${MAX_ITEMS}];
 uniform vec4 u_look[${MAX_ITEMS}];
 uniform vec2 u_period;
+uniform vec4 u_wallKnot[${MAX_ITEMS}];
+uniform vec2 u_knotPeriod;
+uniform float u_knot;
+uniform float u_knotTube;
+uniform mat3 u_knotTurn;
 
 vec2 fit(vec2 d, float radius, float aspect) {
   vec2 uv = d / (2.0 * radius) * vec2(aspect > 1.0 ? 1.0 / aspect : 1.0, aspect > 1.0 ? 1.0 : aspect);
@@ -85,6 +94,10 @@ vec2 onWall(int k, vec2 at) {
   vec2 d = at - u_wall[k].xy;
   return fit(d - u_period * floor(d / u_period + 0.5), u_wall[k].z, u_look[k].x);
 }
+vec2 onKnot(int k, vec2 at) {
+  vec2 d = at - u_wallKnot[k].xy;
+  return fit(d - u_knotPeriod * floor(d / u_knotPeriod + 0.5), u_wallKnot[k].z, u_look[k].x);
+}
 `;
 
 const VERTEX_STATE = `
@@ -101,9 +114,13 @@ layout(location=1) in ivec4 a_cell;
 layout(location=2) in vec2 a_edge;
 // One unit of length from this side towards the middle of the cell, at both addresses.
 layout(location=3) in vec4 a_inward;
+// The same corner and inward direction on the knot chart (corner x,y; fold x,y).
+layout(location=4) in vec4 a_knot;
+layout(location=5) in int a_knotCell;
 uniform int u_ground;
 out vec3 v_unit;
 out vec2 v_wall;
+out vec2 v_knot;
 out vec3 v_normal;
 out vec3 v_world;
 out vec2 v_edge;
@@ -114,19 +131,33 @@ void main() {
   vec4 here = cell(a_cell.x);
   int now = int(here.x);
   int before = int(here.y);
-  int beside = u_ground == 0 ? a_cell.y : u_ground == 1 ? a_cell.z : a_cell.w;
+  int beside = u_ground == 0 ? a_cell.y : u_ground == 1 ? a_cell.z : u_ground == 2 ? a_cell.w : a_knotCell;
   v_owner = ivec3(now, before, beside < 0 ? -1 : int(cell(beside).x));
   v_mix = here.z;
   float height = mix(lift(before), lift(now), here.z);
   height += 0.03 * sin(3.14159 * here.z) * float(now != before);
-  vec3 at;
-  float size;
-  place(a_sheet, at, v_normal, size, v_open);
+  vec3 atN;
+  vec3 normalN;
+  float sizeN;
+  float openN;
+  place(a_sheet, atN, normalN, sizeN, openN);
+  vec3 atK;
+  vec3 normalK;
+  float sizeK;
+  float openK;
+  placeKnot(a_knot, atK, normalK, sizeK, openK);
+  float k = u_knot;
+  vec3 at = mix(atN, atK, k);
+  vec3 normal = normalize(mix(normalN, normalK, k));
+  float size = mix(sizeN, sizeK, k);
+  v_open = mix(openN, openK, k);
+  v_normal = normal;
   vec4 worn = a_sheet + a_inward * (height + 0.015) * a_edge.y;
   v_unit = unitOf(worn.xy);
   v_wall = worn.zw;
+  v_knot = a_knot.xy + a_knot.zw * (height + 0.015) * a_edge.y;
   v_edge = a_edge;
-  v_world = at + v_normal * mix(height, -0.015, a_edge.y) * size;
+  v_world = at + normal * mix(height, -0.015, a_edge.y) * size;
   gl_Position = u_matrix * vec4(v_world, 1.0);
 }`;
 
@@ -144,6 +175,7 @@ uniform vec3 u_catch;
 const float HORIZON = ${HORIZON.toFixed(3)};
 in vec3 v_unit;
 in vec2 v_wall;
+in vec2 v_knot;
 in vec3 v_normal;
 in vec3 v_world;
 in vec2 v_edge;
@@ -171,7 +203,8 @@ vec3 film(float facing) {
 }
 vec3 paint(int owner) {
   int k = max(owner, 0);
-  vec3 picture = mix(look(k, onSphere(k, v_unit)), look(k, onWall(k, v_wall)), u_skin);
+  vec3 normalPicture = mix(look(k, onSphere(k, v_unit)), look(k, onWall(k, v_wall)), u_skin);
+  vec3 picture = mix(normalPicture, look(k, onKnot(k, v_knot)), u_knot);
   return owner < 0 ? u_glass : picture;
 }
 
@@ -250,6 +283,7 @@ export class BoardRenderer {
   private readonly uniforms = new Map<string, WebGLUniformLocation | null>();
   private staleMips = false;
   private readonly period: readonly [number, number];
+  private readonly knotPeriod: readonly [number, number];
 
   /** Throws when the browser has no WebGL2; the caller shows the list instead. */
   constructor(canvas: HTMLCanvasElement, sheet: BoardSheet, itemCount: number) {
@@ -257,32 +291,49 @@ export class BoardRenderer {
     if (gl === null) throw new Error('chamber: WebGL2 unavailable');
     this.gl = gl;
     this.program = link(gl, VERTEX, FRAGMENT);
-    const { wall, across, middles } = sheet;
+    const { wall, across, middles, knot } = sheet;
     this.period = wall.ring.period;
+    this.knotPeriod = knot === undefined ? [1, 1] : knot.ring.period;
 
     const floats: number[] = [];
+    const knotFloats: number[] = [];
+    const knotCells: number[] = [];
     const indices: number[] = [];
     middles.forEach((middle, index) => {
       const ring = wall.corners[index]!.map((flat, at) => [...wall.sphereCorners[index]![at]!, ...flat]);
+      const knotRing = knot === undefined ? null : knot.corners[index]!;
+      const knotMiddle = knot === undefined ? ([0, 0] as const) : knot.topology.centers[index]!;
+      const knotAcross = knot === undefined ? null : knot.ringAcross[index]!;
       ring.forEach((from, side) => {
         const to = ring[(side + 1) % 6]!;
         const inward = middle.map((value, axis) => value - (from[axis]! + to[axis]!) / 2);
         const onBall = Math.hypot(inward[0]! * Math.cos(middle[1]), inward[1]!);
         const onFlat = Math.hypot(inward[2]!, inward[3]!);
         const fold = inward.map((value, axis) => value / (axis < 2 ? onBall : onFlat));
-        const put = (point: readonly number[], rim: number, foot: number): void => {
+        const knotFrom = knotRing === null ? ([0, 0] as const) : knotRing[side]!;
+        const knotTo = knotRing === null ? ([0, 0] as const) : knotRing[(side + 1) % 6]!;
+        const knotIn = [
+          knotMiddle[0] - (knotFrom[0] + knotTo[0]) / 2,
+          knotMiddle[1] - (knotFrom[1] + knotTo[1]) / 2,
+        ];
+        const knotLength = Math.hypot(knotIn[0]!, knotIn[1]!) || 1;
+        const knotFold = [knotIn[0]! / knotLength, knotIn[1]! / knotLength];
+        const put = (point: readonly number[], rim: number, foot: number, knotPoint: readonly [number, number]): void => {
           floats.push(...point, rim, foot, ...fold);
+          knotFloats.push(knotPoint[0], knotPoint[1], knotFold[0]!, knotFold[1]!);
+          knotCells.push(knotAcross === null ? -1 : knotAcross[side]!);
           indices.push(index, across[index]![side]!, wall.across[index]![side]!, wall.ringAcross[index]![side]!);
         };
-        put(middle, 0, 0);
-        put(from, 1, 0);
-        put(to, 1, 0);
-        put(to, 1, 0);
-        put(from, 1, 0);
-        put(from, 1, 1);
-        put(to, 1, 0);
-        put(from, 1, 1);
-        put(to, 1, 1);
+        const knotMiddlePoint: readonly [number, number] = [knotMiddle[0], knotMiddle[1]];
+        put(middle, 0, 0, knotMiddlePoint);
+        put(from, 1, 0, knotFrom);
+        put(to, 1, 0, knotTo);
+        put(to, 1, 0, knotTo);
+        put(from, 1, 0, knotFrom);
+        put(from, 1, 1, knotFrom);
+        put(to, 1, 0, knotTo);
+        put(from, 1, 1, knotFrom);
+        put(to, 1, 1, knotTo);
       });
     });
     this.vertexCount = indices.length / 4;
@@ -301,9 +352,19 @@ export class BoardRenderer {
     gl.bufferData(gl.ARRAY_BUFFER, new Int32Array(indices), gl.STATIC_DRAW);
     gl.enableVertexAttribArray(1);
     gl.vertexAttribIPointer(1, 4, gl.INT, 16, 0);
+    const knotBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, knotBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(knotFloats), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 16, 0);
+    const knotCellBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, knotCellBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Int32Array(knotCells), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(5);
+    gl.vertexAttribIPointer(5, 1, gl.INT, 4, 0);
 
     gl.bindVertexArray(null);
-    this.buffers.push(floatBuffer, indexBuffer);
+    this.buffers.push(floatBuffer, indexBuffer, knotBuffer, knotCellBuffer);
 
     this.layers = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.layers);
@@ -375,11 +436,13 @@ export class BoardRenderer {
     }
     const frame = new Float32Array(MAX_ITEMS * 4);
     const wall = new Float32Array(MAX_ITEMS * 4);
+    const wallKnot = new Float32Array(MAX_ITEMS * 4);
     const look = new Float32Array(MAX_ITEMS * 4);
     const accents = new Float32Array(MAX_ITEMS * 3);
     frames.forEach((entry, item) => {
       frame.set([...entry.center, entry.radius], item * 4);
       wall.set(entry.wall, item * 4);
+      wallKnot.set(entry.knotWall, item * 4);
       look.set([entry.aspect, entry.heat, entry.moving ? 1 : 0, entry.picture ? 1 : 0], item * 4);
       accents.set(entry.accent, item * 3);
     });
@@ -418,6 +481,8 @@ export class BoardRenderer {
     gl.uniform1i(this.uniform('u_ground'), view.ground);
     gl.uniform1f(this.uniform('u_knot'), view.knot);
     gl.uniform1f(this.uniform('u_knotTube'), view.knotTube);
+    gl.uniform2f(this.uniform('u_knotPeriod'), ...this.knotPeriod);
+    gl.uniformMatrix3fv(this.uniform('u_knotTurn'), false, view.knotTurn);
     gl.uniform1f(this.uniform('u_roll'), view.roll);
     gl.uniform2f(this.uniform('u_ring'), ...view.ring);
     gl.uniform1f(this.uniform('u_tip'), view.tip);
@@ -425,6 +490,7 @@ export class BoardRenderer {
     gl.uniform2f(this.uniform('u_period'), ...this.period);
     gl.uniform4fv(this.uniform('u_frame'), frame);
     gl.uniform4fv(this.uniform('u_wall'), wall);
+    gl.uniform4fv(this.uniform('u_wallKnot'), wallKnot);
     gl.uniform4fv(this.uniform('u_look'), look);
     gl.uniform3fv(this.uniform('u_accent'), accents);
     gl.bindVertexArray(this.vertexArray);

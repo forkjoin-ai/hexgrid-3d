@@ -42,7 +42,7 @@ import {
   type MediaArm,
   type TritonDecoders,
 } from './media';
-import { FIELD_OF_VIEW, FOCAL, KNOT, RING_SWELL, knotTubeRadius, lookFrom, place, project, turnTo, type Pose, type SheetPoint, type Vec3 } from './pose';
+import { FIELD_OF_VIEW, FOCAL, KNOT, RING_SWELL, knotPlace, knotTubeRadius, lookFrom, place, project, projectAt, turnTo, type Pose, type SheetPoint, type Vec3 } from './pose';
 import { BoardRenderer, MAX_ITEMS, type BoardSheet, type TerritoryFrame } from './renderer';
 import { buildWall, type Wall } from './wall';
 
@@ -195,20 +195,21 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   const knotMiddles = middlesOf(knotWall);
   // Whose neighbours count follows the view.
   let view: ChamberView = options.view ?? 'sphere';
-  let wall = view === 'knot' ? knotWall : normalWall;
-  let middles = view === 'knot' ? knotMiddles : normalMiddles;
-  let sheet: BoardSheet = { wall, across: wall.sphereAcross, middles };
+  const wall = normalWall;
+  const middles = normalMiddles;
+  const sheet: BoardSheet = { wall, across: wall.sphereAcross, middles, knot: knotWall };
   const knotTube = knotTubeRadius(knotWall.columns, knotWall.rows);
+  const knotPeriod = knotWall.ring.period;
   const topology = (): LifeTopology => {
     if (view === 'sphere') return round;
     if (view === 'wall') return normalWall.topology;
     if (view === 'knot') return knotWall.ring;
     return normalWall.ring;
   };
-  let period = wall.ring.period;
-  let ringSize: readonly [number, number] = [period[1] / (2 * Math.PI), period[0] / (2 * Math.PI)];
-  let inFour: readonly [number, number] = [ringSize[0] / Math.hypot(...ringSize), ringSize[1] / Math.hypot(...ringSize)];
-  let ringGrow = ((ringSize[1] * RING_SWELL + ringSize[0]) * (1 - inFour[0])) / inFour[1];
+  const period = wall.ring.period;
+  const ringSize: readonly [number, number] = [period[1] / (2 * Math.PI), period[0] / (2 * Math.PI)];
+  const inFour: readonly [number, number] = [ringSize[0] / Math.hypot(...ringSize), ringSize[1] / Math.hypot(...ringSize)];
+  const ringGrow = ((ringSize[1] * RING_SWELL + ringSize[0]) * (1 - inFour[0])) / inFour[1];
   /** The short way along an axis of the sheet, where its edges meet. */
   const ringed = (): boolean => FORM[view] >= FORM.ring;
   const short = (gap: number, axis: 0 | 1): number => (ringed() ? wrapped(gap, period[axis]) : gap);
@@ -269,28 +270,6 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     );
   };
 
-  /**
-   * The knot is a different sheet, not only a different pose: its chart is a
-   * long strip that wraps a hose around the knot curve, so its hex corners and
-   * period differ from the wall's. Swap the geometry (and the renderer that
-   * uploaded the slot textures) when a view crosses that boundary.
-   */
-  const useShape = (next: ChamberView): void => {
-    const knot = next === 'knot';
-    wall = knot ? knotWall : normalWall;
-    middles = knot ? knotMiddles : normalMiddles;
-    sheet = { wall, across: wall.sphereAcross, middles };
-    period = wall.ring.period;
-    ringSize = [period[1] / (2 * Math.PI), period[0] / (2 * Math.PI)] as const;
-    inFour = [ringSize[0] / Math.hypot(...ringSize), ringSize[1] / Math.hypot(...ringSize)] as const;
-    ringGrow = ((ringSize[1] * RING_SWELL + ringSize[0]) * (1 - inFour[0])) / inFour[1];
-    renderer.dispose();
-    renderer = new BoardRenderer(canvas, sheet, capacity);
-    slots.forEach((slot, item) => {
-      if (slot !== null) renderer.upload(item, slot.picture, slot.media?.moving ?? false);
-    });
-  };
-
   // ---- territories -------------------------------------------------------------------
   let counts = territory(life);
   interface Ground {
@@ -298,11 +277,14 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     radius: number;
     /** On the wall: x, y, radius. */
     wall: Vec3;
+    /** On the knot chart: x, y, radius. */
+    knotWall: Vec3;
   }
   const groundAt = (cell: number): Ground => ({
     center: [...cells[cell]!.center] as Vec3,
     radius: 0.05,
     wall: [middles[cell]![2], middles[cell]![3], wall.cellRadius],
+    knotWall: [knotMiddles[cell]![2], knotMiddles[cell]![3], knotWall.cellRadius],
   });
   const frames = homes.map(groundAt);
   const targets = homes.map(groundAt);
@@ -320,28 +302,41 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       if (mine.length === 0) return;
       const sum: Vec3 = [0, 0, 0];
       const [, , fromX, fromY] = middles[mine[0]!]!;
+      const [, , fromKnotX, fromKnotY] = knotMiddles[mine[0]!]!;
       let x = 0;
       let y = 0;
+      let knotX = 0;
+      let knotY = 0;
       for (const cell of mine) {
         const center = cells[cell]!.center;
         for (const axis of [0, 1, 2] as const) sum[axis] += center[axis];
         x += short(middles[cell]![2] - fromX, 0);
         y += short(middles[cell]![3] - fromY, 1);
+        knotX += wrapped(knotMiddles[cell]![2] - fromKnotX, knotPeriod[0]);
+        knotY += wrapped(knotMiddles[cell]![3] - fromKnotY, knotPeriod[1]);
       }
       const center = normalize(sum);
       x = short(fromX + x / mine.length, 0);
       y = short(fromY + y / mine.length, 1);
+      knotX = wrapped(fromKnotX + knotX / mine.length, knotPeriod[0]);
+      knotY = wrapped(fromKnotY + knotY / mine.length, knotPeriod[1]);
       // How far the cells really reach, against the radius of a round patch with as many.
       let reach = 0;
       let reachFlat = 0;
+      let reachKnot = 0;
       let nearest = Infinity;
       for (const cell of mine) {
         const c = cells[cell]!.center;
         const angle = Math.acos(Math.min(1, c[0] * center[0] + c[1] * center[1] + c[2] * center[2]));
         const flat = Math.hypot(short(middles[cell]![2] - x, 0), short(middles[cell]![3] - y, 1));
+        const flatKnot = Math.hypot(
+          wrapped(knotMiddles[cell]![2] - knotX, knotPeriod[0]),
+          wrapped(knotMiddles[cell]![3] - knotY, knotPeriod[1])
+        );
         reach = Math.max(reach, angle);
         reachFlat = Math.max(reachFlat, flat);
-        const off = view === 'sphere' ? angle : flat;
+        reachKnot = Math.max(reachKnot, flatKnot);
+        const off = view === 'sphere' ? angle : view === 'knot' ? flatKnot : flat;
         if (off < nearest) {
           nearest = off;
           anchors[item] = cell;
@@ -349,11 +344,13 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       }
       const cap = Math.acos(Math.max(-1, 1 - (2 * mine.length) / cells.length));
       const disc = wall.cellRadius * Math.sqrt((mine.length * 1.5 * Math.sqrt(3)) / Math.PI);
+      const knotDisc = knotWall.cellRadius * Math.sqrt((mine.length * 1.5 * Math.sqrt(3)) / Math.PI);
       // A picture covers its ground; a card must stay whole, so it keeps to the round part.
       const picture = (slots[item]?.media?.arm ?? 'text') !== 'text';
       target.center = center;
       target.radius = Math.max(cap * 0.98, picture ? reach * 0.95 : 0);
       target.wall = [x, y, Math.max(disc * 0.98, picture ? reachFlat * 0.98 : 0)];
+      target.knotWall = [knotX, knotY, Math.max(knotDisc * 0.98, picture ? reachKnot * 0.98 : 0)];
     });
   };
   measure();
@@ -381,11 +378,15 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   let form: number = FORM[view];
   let formFrom = form;
   let formLeft = 0;
+  /** Blend from the ordinary shape (sphere/wall/ring/inside) to the knot sleeve. */
+  let knotMorph = view === 'knot' ? 1 : 0;
+  let knotFrom = knotMorph;
+  let knotTo = knotMorph;
   let drift = 1;
 
   /** What the hand has done in each view: sphere yaw and pitch, wall pan, ring turn and roll. */
   const rolledBy: [number, number] = [0, 0];
-  const hand: Record<ChamberView, [number, number]> = { sphere: [0, 0.18], wall: [0, 0], ring: rolledBy, inside: rolledBy, knot: rolledBy };
+  const hand: Record<ChamberView, [number, number]> = { sphere: [0, 0.18], wall: [0, 0], ring: rolledBy, inside: rolledBy, knot: [0, 0.35] };
   let zoom = 1;
   let spin: [number, number] = [0, 0];
   let aim: [number, number] | null = null;
@@ -414,24 +415,24 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     const high = ringSize[1] * RING_SWELL * Math.sin(RING_TILT) + ringSize[0] + 0.17;
     return Math.max(high, wide / aspect()) * FOCAL + 0.5;
   };
-  const distance = (form: number): number => {
+  const distance = (form: number, knotBlend = knotMorph): number => {
     // Fit the sphere (radius ~1.1 with raised cells) in the shorter direction.
     const half = Math.min(FIELD_OF_VIEW / 2, Math.atan(Math.tan(FIELD_OF_VIEW / 2) * aspect()));
     const ball = 1.09 / Math.sin(half);
     // The knot's own reach: the trefoil curve plus the hose around it.
-    const hose = view === 'knot' ? (KNOT.major + KNOT.minor + knotTube) * 1.06 / Math.sin(half) + 0.4 : ringDistance();
+    const hose = (KNOT.major + KNOT.minor + knotTube) * 1.06 / Math.sin(half) + 0.4;
     // The wall fills the height; a narrow window sees part of it and moves across. Halfway,
     // the sheet needs a little more room than either.
     const bent = 1.32 * FOCAL + 0.4;
     const flat = (wall.height / 2) * 1.04 * FOCAL;
-    const at = form < 0.5 ? mix(ball, bent, form * 2) : form < 1 ? mix(bent, flat, form * 2 - 1) : mix(flat, hose, Math.min(1, form - 1));
-    return at / zoom;
+    const at = form < 0.5 ? mix(ball, bent, form * 2) : form < 1 ? mix(bent, flat, form * 2 - 1) : mix(flat, ringDistance(), Math.min(1, form - 1));
+    return mix(at, hose, knotBlend) / zoom;
   };
   /** How far the hand can go in this view. */
   const reachOf = (which: ChamberView): [number, number] => {
-    if (which === 'sphere') return [Infinity, 1.35];
+    if (which === 'sphere' || which === 'knot') return [Infinity, 1.35];
     // A ring has no edges.
-    if (which === 'ring' || which === 'inside' || which === 'knot') return [Infinity, Infinity];
+    if (which === 'ring' || which === 'inside') return [Infinity, Infinity];
     const high = ((wall.height / 2) * 1.04) / zoom;
     return [Math.max(0, wall.width / 2 - high * aspect() * 0.97), Math.max(0, wall.height / 2 - high * 0.97)];
   };
@@ -459,8 +460,10 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       span: [wall.width / (2 * Math.PI), wall.height / Math.PI],
       matrix,
       eye,
-      knot: view === 'knot' && now >= FORM.knot - 0.001 ? 1 : 0,
+      knot: knotMorph,
       knotTube,
+      knotPeriod,
+      knotTurn: turnTo(hand.knot[0], hand.knot[1]),
       turn: turnTo(yaw * ball, hand.sphere[1] * ball + RING_TILT * smooth(roll)),
       // A pull past the edge gives a little, so it can be felt before it is let go.
       pan: [
@@ -499,7 +502,13 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   const facing = (which: ChamberView, item: number): [number, number] => {
     const { center, wall: flat } = targets[item]!;
     if (which === 'sphere') return [Math.atan2(center[0], center[2]), clamp(Math.asin(center[1]), -1.1, 1.1)];
-    if (which === 'ring' || which === 'inside' || which === 'knot') {
+    if (which === 'knot') {
+      const local: Pose = { ...pose(FORM.knot), knotTurn: turnTo(0, 0) };
+      const at = knotPlace(local, knotMiddles[anchors[item] ?? homes[item]!]!).at;
+      const length = Math.hypot(...at) || 1;
+      return [Math.atan2(at[0], at[2]), clamp(Math.asin(at[1] / length), -1.35, 1.35)];
+    }
+    if (which === 'ring' || which === 'inside') {
       const front = ringFront(formLeft > 0 ? FORM[which] : form);
       return [flat[0] - front[0], flat[1] - front[1]];
     }
@@ -519,9 +528,9 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     const at = hand[view];
     const reach = reachOf(view);
     const least = Math.max(1, Math.min(canvas.clientWidth, canvas.clientHeight));
-    const flatUnit = view === 'sphere' ? 2.2 / least / zoom : (2 * distance(form)) / FOCAL / Math.max(1, canvas.clientHeight);
+    const flatUnit = view === 'sphere' || view === 'knot' ? 2.2 / least / zoom : (2 * distance(form)) / FOCAL / Math.max(1, canvas.clientHeight);
     // The front of a ring is larger than the sheet it is made of: keep it under the finger.
-    const unit = flatUnit / (ringed() && formLeft === 0 ? place({ ...pose(), pan: [0, 0] }, [0, 0, 0, 0]).size : 1);
+    const unit = flatUnit / (view !== 'knot' && ringed() && formLeft === 0 ? place({ ...pose(), pan: [0, 0] }, [0, 0, 0, 0]).size : 1);
     const wanted = [at[0] - dx * unit, at[1] + dy * unit] as const;
     at[0] = clamp(wanted[0], -reach[0], reach[0]);
     at[1] = clamp(wanted[1], -reach[1], reach[1]);
@@ -563,7 +572,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     // The near side of a ring hides its far side.
     const under: Array<{ cell: number; gap: number; depth: number }> = [];
     middles.forEach((middle, cell) => {
-      const at = project(now, middle, 0.04);
+      const at = projectAt(now, middle, knotMiddles[cell]!, 0.04);
       if (at === null) return;
       const gap = Math.hypot(at.x * ratio - px, at.y - py);
       if (gap < (size * at.size) / at.depth) under.push({ cell, gap, depth: at.depth });
@@ -733,10 +742,21 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     if (now.roll === 1) {
       // Straight lines just outside the ring, all the way round it.
       const dots: Array<readonly [number, number]> = [];
+      const pureNormal: Pose = { ...now, knot: 0 };
+      const pureKnot: Pose = { ...now, knot: 1 };
       for (let u = 0; u < 48; u += 1) {
         for (let v = 0; v < 20; v += 1) {
-          const at = project(now, [0, 0, (period[0] * u) / 48, (period[1] * v) / 20], 0.1);
-          if (at !== null) dots.push([((at.x + 1) / 2) * canvas.clientWidth, ((1 - at.y) / 2) * canvas.clientHeight]);
+          const normal = project(pureNormal, [0, 0, (period[0] * u) / 48, (period[1] * v) / 20], 0.1);
+          if (normal !== null) dots.push([((normal.x + 1) / 2) * canvas.clientWidth, ((1 - normal.y) / 2) * canvas.clientHeight]);
+          if (now.knot > 0) {
+            const knot = projectAt(
+              pureKnot,
+              [0, 0, 0, 0],
+              [0, 0, (knotPeriod[0] * u) / 48, (knotPeriod[1] * v) / 20],
+              0.1
+            );
+            if (knot !== null) dots.push([((knot.x + 1) / 2) * canvas.clientWidth, ((1 - knot.y) / 2) * canvas.clientHeight]);
+          }
         }
       }
       const lines = Array.from({ length: 24 }, (_, index) => {
@@ -768,7 +788,8 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   const takeStock = (ms: number): void => {
     const now = pose();
     const facing = slots.map((slot, item) => {
-      const at = slot === null ? null : project(now, middles[anchors[item]!]!, 0.04);
+      const cell = anchors[item]!;
+      const at = slot === null ? null : projectAt(now, middles[cell]!, knotMiddles[cell]!, 0.04);
       if (at === null || Math.abs(at.x) > 1 || Math.abs(at.y) > 1) return 0;
       return Math.max(0.1, 1 - Math.hypot(at.x * aspect(), at.y));
     });
@@ -829,6 +850,10 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       shown.radius += (target.radius - shown.radius) * ease;
       for (const axis of [0, 1] as const) shown.wall[axis] += short(target.wall[axis] - shown.wall[axis], axis) * ease;
       shown.wall[2] += (target.wall[2] - shown.wall[2]) * ease;
+      for (const axis of [0, 1] as const) {
+        shown.knotWall[axis] += wrapped(target.knotWall[axis] - shown.knotWall[axis], knotPeriod[axis]) * ease;
+      }
+      shown.knotWall[2] += (target.knotWall[2] - shown.knotWall[2]) * ease;
     });
     for (let cell = 0; cell < progress.length; cell += 1) {
       if (progress[cell]! >= 1) continue;
@@ -837,8 +862,10 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     }
     if (formLeft > 0) {
       formLeft = Math.max(0, formLeft - dt / (MORPH_MS * Math.max(1, Math.abs(FORM[view] - formFrom))));
-      form = formLeft === 0 ? FORM[view] : mix(formFrom, FORM[view], smooth(1 - formLeft));
-    } else if (ringed() && !reduced && (options.attention?.wander ?? true) && drags.size === 0 && started - lastActAt > PRESENCE_MS) {
+      const progress = smooth(1 - formLeft);
+      form = formLeft === 0 ? FORM[view] : mix(formFrom, FORM[view], progress);
+      knotMorph = formLeft === 0 ? knotTo : mix(knotFrom, knotTo, progress);
+    } else if (view !== 'knot' && ringed() && !reduced && (options.attention?.wander ?? true) && drags.size === 0 && started - lastActAt > PRESENCE_MS) {
       form = clamp(form + (drift * dt) / DRIFT_MS, FORM.ring, FORM.inside);
       if (form === FORM.ring) drift = 1;
       else if (form === FORM.inside) drift = -1;
@@ -846,8 +873,8 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     if (aim !== null) {
       const turn = 1 - Math.exp(-dt / 520);
       const at = hand[view];
-      at[0] += (view === 'sphere' ? angleDelta(at[0], aim[0]) : short(aim[0] - at[0], 0)) * turn;
-      at[1] += short(aim[1] - at[1], 1) * turn;
+      at[0] += (view === 'sphere' || view === 'knot' ? angleDelta(at[0], aim[0]) : short(aim[0] - at[0], 0)) * turn;
+      at[1] += (view === 'knot' ? aim[1] - at[1] : short(aim[1] - at[1], 1)) * turn;
     } else if (drags.size === 0 && Math.abs(spin[0]) > 0.02) {
       move(spin[0], spin[1]);
       spin[0] *= Math.exp(-dt / 260);
@@ -898,7 +925,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         height,
         finish,
         time: reduced ? 0 : (now / 1000) % 10_000,
-        ground: view === 'sphere' ? 0 : view === 'wall' ? 1 : 2,
+        ground: view === 'sphere' ? 0 : view === 'wall' ? 1 : view === 'knot' ? 3 : 2,
         focus: hovered !== -1 ? hovered : focused !== -1 ? focused : attention.gaze(),
       },
       frames.map((shown, item): TerritoryFrame => {
@@ -908,6 +935,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
           center: shown.center,
           radius: shown.radius,
           wall: shown.wall,
+          knotWall: shown.knotWall,
           aspect: media?.aspect ?? 1,
           heat: Math.sqrt(counts[item]! / largest),
           accent: accent(slot?.item.group ?? 0),
@@ -1002,9 +1030,6 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       if (next === view && (form === FORM[next] || formLeft > 0)) return;
       const subject = focused !== -1 ? focused : attention.gaze();
       const ground = topology();
-      const enteringKnot = next === 'knot';
-      const leavingKnot = view === 'knot';
-      if (enteringKnot !== leavingKnot) useShape(next);
       view = next;
       zoom = 1;
       spin = [0, 0];
@@ -1014,16 +1039,13 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         become(resettle(topology(), life));
         measure();
       }
-      if (enteringKnot) {
-        // The knot is another sheet, so it arrives whole rather than unrolling
-        // through the wall; leaving it uses the ordinary ring-to-shape morph.
-        form = FORM.knot;
-        formFrom = form;
-        formLeft = 0;
-      } else {
-        formFrom = form;
-        formLeft = reduced ? 0 : 1;
-        if (reduced) form = FORM[view];
+      formFrom = form;
+      knotFrom = knotMorph;
+      knotTo = next === 'knot' ? 1 : 0;
+      formLeft = reduced ? 0 : 1;
+      if (reduced) {
+        form = FORM[view];
+        knotMorph = knotTo;
       }
       if (next === 'wall') hand.wall = [0, 0];
       if (subject !== -1 && slots[subject] !== null) {
@@ -1072,7 +1094,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         moving: formLeft > 0,
         items: occupied().map((index) => {
           const slot = slots[index]!;
-          const spot = project(now, middles[anchors[index]!]!, 0.04);
+          const spot = projectAt(now, middles[anchors[index]!]!, knotMiddles[anchors[index]!]!, 0.04);
           // One side of a ring can hide another.
           const hidden =
             spot !== null && ringed() && itemAt(((spot.x + 1) / 2) * canvas.clientWidth, ((1 - spot.y) / 2) * canvas.clientHeight) !== index;
