@@ -26,6 +26,16 @@ export interface HexItem {
   readonly body?: string;
   /** Items of one group are placed side by side and share an accent colour. */
   readonly group?: number;
+  /** Optional per-item colour, used instead of the group's accent. */
+  readonly color?: string;
+  /** Optional card colours for hosts that match their own interface. */
+  readonly cardColors?: {
+    readonly top: string;
+    readonly bottom: string;
+    readonly title: string;
+    readonly body: string;
+    readonly fade: string;
+  };
   /** Resting attention, any positive scale. */
   readonly salience?: number;
   readonly media: HexMedia;
@@ -120,16 +130,17 @@ export type ChamberFinish = 'film' | 'blue' | 'plain';
 export function drawCard(context: CanvasRenderingContext2D, item: HexItem, finish: ChamberFinish = 'film'): void {
   const size = LAYER_SIZE;
   const group = item.group ?? 0;
+  const custom = item.cardColors;
   const ground = context.createLinearGradient(0, 0, size, size);
-  ground.addColorStop(0, finish === 'blue' ? '#1b2740' : '#1c1c1f');
-  ground.addColorStop(1, finish === 'blue' ? '#0f1728' : '#101012');
+  ground.addColorStop(0, custom ? custom.top : finish === 'blue' ? '#1b2740' : '#1c1c1f');
+  ground.addColorStop(1, custom ? custom.bottom : finish === 'blue' ? '#0f1728' : '#101012');
   context.fillStyle = ground;
   context.fillRect(0, 0, size, size);
   // The group's colour as a light falling on the card, not as its ground.
   const glow = context.createRadialGradient(size / 2, 0, 0, size / 2, 0, size * 0.9);
-  glow.addColorStop(0, accentCss(group));
+  glow.addColorStop(0, item.color ?? accentCss(group));
   glow.addColorStop(1, 'transparent');
-  context.globalAlpha = finish === 'blue' ? 0.28 : 0;
+  context.globalAlpha = custom ? 0.13 : finish === 'blue' ? 0.28 : 0;
   context.fillStyle = glow;
   context.fillRect(0, 0, size, size);
   context.globalAlpha = 1;
@@ -157,14 +168,14 @@ export function drawCard(context: CanvasRenderingContext2D, item: HexItem, finis
   const gap = bodyLines.length > 0 ? 18 : 0;
   let y = size / 2 - (title.length * titleLine + gap + bodyLines.length * bodyLine) / 2;
   context.font = titleFont(px);
-  context.fillStyle = '#f6f8fc';
+  context.fillStyle = custom ? custom.title : '#f6f8fc';
   for (const line of title) {
     context.fillText(line, size / 2, y + titleLine / 2);
     y += titleLine;
   }
   y += gap;
   context.font = '450 ' + String(bodyPx) + 'px ui-sans-serif, system-ui, sans-serif';
-  context.fillStyle = 'rgb(232 238 248 / 0.86)';
+  context.fillStyle = custom ? custom.body : 'rgb(232 238 248 / 0.86)';
   for (const line of bodyLines) {
     context.fillText(line, size / 2, y + bodyLine / 2);
     y += bodyLine;
