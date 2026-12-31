@@ -38,6 +38,7 @@ export interface BoardView extends Pose {
   /** Whose neighbours are in force: 0 the sphere's, 1 the wall's, 2 the ring's, 3 the knot's. */
   readonly ground: 0 | 1 | 2 | 3;
   readonly finish: ChamberFinish;
+  readonly restrained?: boolean;
   /** Seconds, for the slow flow of the film. */
   readonly time: number;
 }
@@ -170,6 +171,7 @@ uniform sampler2D u_film;
 uniform float u_sheen;
 uniform float u_time;
 uniform vec3 u_glass;
+uniform float u_restrained;
 // The colour of light caught on an edge.
 uniform vec3 u_catch;
 const float HORIZON = ${HORIZON.toFixed(3)};
@@ -228,7 +230,7 @@ void main() {
     // The fold catches the light in the picture's own colours; the accent only says whose it is.
     float held = now == u_focus ? 1.0 : 0.0;
     base *= 1.0 + (0.30 + 0.25 * held) * rim;
-    base = mix(base, tint, (0.05 + 0.12 * held) * rim);
+    base = mix(base, tint, (0.05 + 0.12 * held + u_restrained * 0.30) * rim);
   }
   // A cell that just changed hands glows in its new owner's colour.
   if (v_owner.x != v_owner.y) base += tint * 0.28 * (1.0 - v_mix) * float(now >= 0);
@@ -477,6 +479,7 @@ export class BoardRenderer {
     gl.uniform1i(this.uniform('u_film'), 2);
     gl.uniform1i(this.uniform('u_knotLut'), 3);
     gl.uniform1f(this.uniform('u_sheen'), view.finish === 'film' ? 1 : 0);
+    gl.uniform1f(this.uniform('u_restrained'), view.restrained ? 1 : 0);
     gl.uniform1f(this.uniform('u_time'), view.time);
     gl.uniform3f(this.uniform('u_glass'), ...glass);
     gl.uniform3f(this.uniform('u_catch'), ...caught);

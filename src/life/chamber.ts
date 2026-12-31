@@ -72,6 +72,8 @@ export interface ChamberOptions {
   readonly reducedMotion?: boolean;
   /** An item became, or stopped being, the one under attention (-1 for none). */
   readonly onFocus?: (item: number) => void;
+  /** Opt linked cards into direct activation after a completed tap. */
+  readonly openOnTap?: (item: number) => boolean;
   /** An item was asked for: a tap on the item already in focus. */
   readonly onOpen?: (item: number) => void;
   /** A person, not the wandering gaze, attended to an item; 1 is roughly a deliberate look. */
@@ -138,6 +140,14 @@ export interface Chamber {
    * order. The item in `near` and the one in focus are never displaced.
    */
   admit(items: readonly HexItem[], near?: number): number[];
+
+  /** Session chamber picking; coordinates are relative to the canvas. */
+  pickItem?: (x: number, y: number) => number;
+  /** Dissolve one item without rebuilding the chamber. */
+  remove?: (item: number, done?: () => void) => void;
+  restore?: (item: number) => void;
+  setDim?: (item: number, dimmed: boolean) => void;
+
   /** Empty the board. */
   clear(): void;
   /** Give an item attention from outside the canvas (a list, a page, a gaze tracker). */
@@ -186,6 +196,14 @@ function angleDelta(from: number, to: number): number {
 const clamp = (value: number, low: number, high: number): number => Math.max(low, Math.min(high, value));
 const mix = (a: number, b: number, t: number): number => a + (b - a) * t;
 const smooth = (t: number): number => t * t * (3 - 2 * t);
+
+/** Convert an optional per-item hex colour for the renderer. */
+function itemAccent(item?: HexItem): [number, number, number] {
+  const color = item?.color;
+  if (!color || !/^#[0-9a-f]{6}$/i.test(color)) return accent(item?.group ?? 0);
+  const value = parseInt(color.slice(1), 16);
+  return [((value >> 16) & 255) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255];
+}
 
 /** The sphere with its tallest cells. */
 const OUTER_RADIUS = 1.085;
@@ -270,6 +288,10 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
     media: LoadedMedia | null;
     refusal: string | null;
     frames: number;
+    exitingAt?: number;
+    exitTimer?: number;
+    dimmed?: boolean;
+    paintedFade?: number;
   }
   const slots: Array<Slot | null> = new Array<Slot | null>(capacity).fill(null);
   const occupied = (): number[] => slots.flatMap((slot, index) => (slot === null ? [] : [index]));
@@ -709,7 +731,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       options.onHold?.(item);
       return;
     }
-    if (item === focused) {
+    if (item === focused || options.openOnTap?.(item)) {
       options.onOpen?.(item);
       return;
     }
@@ -967,6 +989,23 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       renderer.upload(item, slot.picture, media.moving);
     });
 
+    slots.forEach((slot, item) => {
+      if (slot === null || slot.item.media.kind !== 'text') return;
+      const exit = slot.exitingAt === undefined ? 0 : clamp((performance.now() - slot.exitingAt) / 700, 0, 1);
+      const fade = 1 - (1 - (slot.dimmed ? 0.55 : 0)) * (1 - exit);
+      if (Math.abs((slot.paintedFade ?? 0) - fade) < 0.015 && !(fade === 0 && (slot.paintedFade ?? 0) !== 0)) return;
+      drawCard(slot.context, slot.item, finish);
+      if (fade > 0) {
+        slot.context.save();
+        slot.context.globalAlpha = fade;
+        slot.context.fillStyle = slot.item.cardColors?.fade ?? '#090e18';
+        slot.context.fillRect(0, 0, slot.picture.width, slot.picture.height);
+        slot.context.restore();
+      }
+      slot.paintedFade = fade;
+      renderer.upload(item, slot.picture, false);
+    });
+
     const ratio = Math.min(2, globalThis.devicePixelRatio || 1) * quality;
     const width = Math.max(1, Math.round(canvas.clientWidth * ratio));
     const height = Math.max(1, Math.round(canvas.clientHeight * ratio));
@@ -989,6 +1028,7 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
         width,
         height,
         finish,
+        restrained: slots.some((slot) => slot?.item.cardColors !== undefined),
         time: reduced ? 0 : (now / 1000) % 10_000,
         ground: view === 'sphere' ? 0 : view === 'wall' ? 1 : view === 'knot' ? 3 : 2,
         focus: hovered !== -1 ? hovered : focused !== -1 ? focused : attention.gaze(),
@@ -1002,8 +1042,8 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
           wall: shown.wall,
           knotWall: shown.knotWall,
           aspect: media?.aspect ?? 1,
-          heat: Math.sqrt(counts[item]! / largest),
-          accent: accent(slot?.item.group ?? 0),
+          heat: Math.sqrt(counts[item]! / largest) * (1 - (slot?.paintedFade ?? 0) * 0.85),
+          accent: itemAccent(slot?.item),
           moving: media?.moving ?? false,
           picture: media !== null && media.arm !== 'text',
         };
@@ -1039,6 +1079,8 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
   };
 
   const empty = (index: number): void => {
+    const leaving = slots[index];
+    if (leaving?.exitTimer !== undefined) window.clearTimeout(leaving.exitTimer);
     slots[index]?.media?.close();
     slots[index] = null;
     attention.leave(index);
@@ -1074,6 +1116,38 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       // Nobody should have to watch it grow who asked for no motion.
       if (reduced) for (let index = 0; index < 60; index += 1) generation();
       return places.slice(0, entering.length);
+    },
+
+    pickItem: (x, y) => itemAt(x, y),
+    remove: (item, done) => {
+      const slot = slots[item];
+      if (!slot) { done?.(); return; }
+      if (slot.exitTimer !== undefined) window.clearTimeout(slot.exitTimer);
+      const finishRemoval = () => {
+        if (slots[item] !== slot) return;
+        slot.exitTimer = undefined;
+        empty(item);
+        measure();
+        done?.();
+      };
+      if (reduced) { finishRemoval(); return; }
+      slot.exitingAt = performance.now();
+      slot.exitTimer = window.setTimeout(finishRemoval, 700);
+      attention.wake();
+    },
+    restore: (item) => {
+      const slot = slots[item];
+      if (!slot) return;
+      if (slot.exitTimer !== undefined) window.clearTimeout(slot.exitTimer);
+      slot.exitTimer = undefined;
+      slot.exitingAt = undefined;
+      attention.wake();
+    },
+    setDim: (item, dimmed) => {
+      const slot = slots[item];
+      if (!slot) return;
+      slot.dimmed = dimmed;
+      attention.wake();
     },
     clear: () => {
       occupied().forEach(empty);
@@ -1222,6 +1296,8 @@ export function createChamber(canvas: HTMLCanvasElement, options: ChamberOptions
       canvas.removeEventListener('webglcontextlost', onLost);
       canvas.removeEventListener('webglcontextrestored', onRestored);
       occupied().forEach((index) => {
+        const timer = slots[index]?.exitTimer;
+        if (timer !== undefined) window.clearTimeout(timer);
         slots[index]?.media?.close();
         slots[index] = null;
       });
